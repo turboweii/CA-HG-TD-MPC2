@@ -111,6 +111,13 @@ class TrafficNetwork:
         # Increase to reduce congestion and move EF out of saturation zone
         self.capacity_scale = traffic_config.get('capacity_scale', 1.0)
 
+        # EV demand scaling. The raw OD EV demand (~7 veh/h -> ~0.35 MW charging
+        # load) is far below the ~10 MW household load, so EV charging could not
+        # perturb the grid. Scaling EV demand makes charging load a meaningful
+        # share of total load (~20-40%), so EV charging can stress the grid and
+        # the PDN service-cap coupling can engage.
+        self.ev_demand_scale = float(traffic_config.get('ev_demand_scale', 1.0))
+
         # Dynamic finite-capacity FCS queues. Under price action there is no
         # capacity-allocation multiplier (m_s == 1): service rate is the fixed
         # installed plug capacity (plugs * station_capacity_scale / service_time).
@@ -608,6 +615,8 @@ class TrafficNetwork:
             destination = od_data.destination[i]
             demand = od_data.demand[i]
             is_ev = od_data.is_ev[i]
+            if is_ev:
+                demand = demand * self.ev_demand_scale
             
             vehicle_type = 'EV' if is_ev else 'GV'
             paths_key = (origin, destination, vehicle_type)

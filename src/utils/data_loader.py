@@ -245,11 +245,14 @@ class DataLoader:
         r = df['r'].values.astype(float)
         x = df['x'].values.astype(float)
         
-        # Convert to per-unit (assuming r, x are already in per-unit or ohms)
-        # If in ohms, divide by base_impedance
-        # Based on typical distribution network data, these appear to be in per-unit
-        r_pu = r
-        x_pu = x
+        # Convert to per-unit on the base_mva used by the power-flow solver.
+        # branch.csv values (e.g. branch 1-2 r=0.000922) are ~10x too small for
+        # the 10 MVA / 12.66 kV base used here (standard IEEE-33 r=0.00922 on a
+        # 10 MVA base). Without this correction the voltage drop is negligible
+        # (~0.005 pu) and the [0.95, 1.05] voltage constraint can never bind.
+        branch_scale = 10.0
+        r_pu = r * branch_scale
+        x_pu = x * branch_scale
         
         self.branch_data = BranchData(
             from_node=from_node,

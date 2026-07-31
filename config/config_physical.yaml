@@ -1,0 +1,56 @@
+# config_physical.yaml - 纯物理环境配置（无 RL）
+# 只含物理段：system / environment / traffic / power_grid / reward / action
+
+system:
+  base_mva: 10.0
+  base_kv: 12.66
+  base_price: 150.0
+
+environment:
+  episode_length: 96          # 96 步 × 15 min = 24 h
+  time_resolution: 0.25       # 每步 0.25 h (15 min)
+  coupling_constant: 0.05     # MWh/vehicle (EV 充电能量，与 reward.e_bar 统一)
+
+traffic:
+  lambda_cost: 0.5
+  lambda_time: 0.5
+  eta_cost: 0.4
+  eta_time: 0.4
+  eta_random: 0.2
+  bpr_alpha: 0.15
+  bpr_beta: 4
+  k_paths: 5
+  capacity_scale: 1.0
+  ev_demand_scale: 8.0       # 放大 EV 需求使充电负荷达总负荷 ~30%（EV 作为显著耦合载体）
+  # 动态有限容量 FCS 队列（EV 作为 TN->PDN 载体；PDN 服务上限耦合在 coupled_env）
+  dynamic_station_queues: true
+  station_capacity_scale: 1.0
+  queue_observations: false
+  queue_observation_scale: 20.0
+
+power_grid:
+  pv_nodes: [9, 12]
+  power_flow_model: distflow
+  load_data_unit: MW
+  # 电压/支路约束（物理硬限，越限计入 reward 与 info）
+  voltage_penalty_coef: 1000.0
+
+reward:
+  formulation: legacy         # 社会福利 = 收入 - 成本 - 外部性
+  e_bar: 0.05                 # MWh/vehicle（与 environment.coupling_constant 一致）
+  mu: 15.0                    # 拥堵权重 $/h
+  carbon_price: 5.0           # $/ton
+  emission_quad: 0.001689
+  emission_linear: 0.897
+  value_of_time: 5.0          # $/veh-hour
+  power_loss_price: 50.0      # $/MWh
+  # 动态队列惩罚（电网紧张时 PDN 服务上限触发排队/未服务）
+  unserved_energy_price: 250.0
+  queue_holding_price: 5.0
+  terminal_unserved_energy_price: 400.0
+
+action:
+  price_offset_min: -10.0     # $/MWh（PDN 充电价偏移）
+  price_offset_max: 10.0
+  toll_min: 0.0               # $（TN 拥堵费）
+  toll_max: 10.0
