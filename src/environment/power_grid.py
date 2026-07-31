@@ -37,7 +37,7 @@ class BranchFlowResult:
 @dataclass
 class PowerFlowState:
     """Current power flow state"""
-    voltage: np.ndarray  # Node voltages (per-unit)
+    voltage: np.ndarray  # Node voltages (per-unit, clipped to [v_min, v_max] for storage)
     p_gen: np.ndarray  # Generator active power (per-unit)
     q_gen: np.ndarray  # Generator reactive power (per-unit)
     p_load: np.ndarray  # Node active power load (per-unit)
@@ -52,6 +52,7 @@ class PowerFlowState:
     # Branch flow results (new)
     branch_flow: Optional['BranchFlowResult'] = None  # Branch power flow results
     branch_violation: float = 0.0  # Branch flow constraint violation
+    voltage_raw: Optional[np.ndarray] = None  # Unclipped voltages (true violation accounting)
 
 
 class PowerGrid:
@@ -148,7 +149,13 @@ class PowerGrid:
         
         # PV nodes
         self.pv_nodes = power_grid_config.get('pv_nodes', [9, 12])
-        
+
+        # Residential load scaling. The household data (~10 MW) far exceeds the
+        # IEEE-33 design load (~3.7 MW); with standard impedances this collapses
+        # voltage to ~0.7 pu. Scaling load down to the network's design level
+        # keeps voltage in a realistic, stressable range ([0.90, 1.0]).
+        self.load_scale = float(power_grid_config.get('load_scale', 1.0))
+
         # Voltage limits (per-unit)
         self.v_min = 0.95
         self.v_max = 1.05
@@ -580,7 +587,13 @@ class PowerGrid:
         
         # Add grid purchase at slack bus
         p_injection[self.slack_idx] += p_grid_purchase
-        
+
+        # Reactive balance at the slack: the slack bus (main grid) supplies the
+        # reactive deficit so that sum(q_injection) == 0. Without this the Q
+        # flows from the backward sweep are systematically biased (the DG Q
+        # dispatch only partially covers reactive demand).
+        q_injection[self.slack_idx] -= float(np.sum(q_injection))
+
         # Backward sweep: from leaves to root
         # P^l_{ij} = Σ_{k∈downstream(j)} P^d_k - Σ_{k∈downstream(j)} P^{dg}_k
         for node in self.reverse_bfs_order:
@@ -717,9 +730,10 @@ class PowerGrid:
             grid_carbon_emission=grid_carbon_emission,
             voltage_violation=voltage_violation,
             branch_flow=branch_flow_result,
-            branch_violation=branch_violation
+            branch_violation=branch_violation,
+            voltage_raw=voltage_raw
         )
-    
+
     def _pandapower_ac_power_flow(self, ev_loads: np.ndarray,
                                    p_loads: np.ndarray, q_loads: np.ndarray) -> None:
         """
@@ -1487,7 +1501,10 @@ class PowerGrid:
             if self.current_load_multipliers is not None:
                 p_loads = p_loads * self.current_load_multipliers
                 q_loads = q_loads * self.current_load_multipliers
-            
+
+            # Network design load scaling (see self.load_scale).
+            p_loads = p_loads * self.load_scale
+            q_loads = q_loads * self.load_scale
             return p_loads, q_loads
         else:
             # Fallback to default load curve
