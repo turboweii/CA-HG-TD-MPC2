@@ -1,0 +1,16 @@
+\nomenclatureentry{A,01\(\mathrm{FL}\)@[{\(\mathrm{FL}\)}]\begingroup Federated learning.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,02\(\mathrm{CPTN}\)@[{\(\mathrm{CPTN}\)}]\begingroup Coupled power and transportation networks.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,03\(\mathrm{FCS}\)@[{\(\mathrm{FCS}\)}]\begingroup Fast Charging station.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,04\(\mathrm{SOCP}\)@[{\(\mathrm{SOCP}\)}]\begingroup Second-order cone programming.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,05\(\mathrm{PDN}\)@[{\(\mathrm{PDN}\)}]\begingroup Power distribution network.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,06\(\mathrm{DRL}\)@[{\(\mathrm{DRL}\)}]\begingroup Deep reinforcement learning.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,06\(\mathrm{DRL}\)@[{\(\mathrm{DRL}\)}]\begingroup Deep reinforcement learning.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,07\(\mathrm{EV}\)@[{\(\mathrm{EV}\)}]\begingroup Electric vehicles.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,08\(\mathrm{VFL}\)@[{\(\mathrm{VFL}\)}]\begingroup Vertical federated learning.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,09\(\mathrm{GCN}\)@[{\(\mathrm{GCN}\)}]\begingroup Graph convolutional Network.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,10\(\mathrm{MDP}\)@[{\(\mathrm{MDP}\)}]\begingroup Markov Decision Process.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{A,11\(\mathrm{SAC}\)@[{\(\mathrm{SAC}\)}]\begingroup Soft Actor-Critic.\nomeqref {0}|nompageref}{1}
+\nomenclatureentry{I,01\(i,\Omega_{DU}\)@[{\(i,\Omega_{DU}\)}]\begingroup Index and Set for dispatchable units. \nomeqref {0}|nompageref}{1}
+\nomenclatureentry{I,02\(j,\Omega_{NDU}\)@[{\(j,\Omega_{NDU}\)}]\begingroup Index and Set for traditional nondispatchable units. \nomeqref {0}|nompageref}{1}
+\nomenclatureentry{P,01@[{}]\begingroup \nomeqref {0}|nompageref}{1}
+\nomenclatureentry{V,01@[{}]\begingroup \nomeqref {0}|nompageref}{1}

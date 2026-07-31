@@ -1,0 +1,209 @@
+# FL-SAC Configuration
+
+# System parameters
+system:
+  base_mva: 10.0  # MVA
+  base_kv: 12.66  # kV
+  base_price: 150.0  # $/MWh for charging price
+
+# Environment parameters
+environment:
+  episode_length: 96  # 96 steps per day (15-min resolution)
+  time_resolution: 0.25  # hours per step (15 minutes = 0.25 hours)
+  coupling_constant: 0.05  # MWh per vehicle
+  
+# Traffic network parameters
+traffic:
+  # Softmin/logit parameters
+  lambda_cost: 0.1  # cost sensitivity ($/path)
+  lambda_time: 6.0  # time sensitivity (compensated for hours: 0.1 * 60)
+  eta_cost: 0.4  # cost-oriented ratio
+  eta_time: 0.4  # time-oriented ratio
+  eta_random: 0.2  # random ratio
+  
+  # BPR function parameters
+  bpr_alpha: 0.15
+  bpr_beta: 4
+  
+  # Road capacity scaling (1.0 = original, 2.0 = double capacity)
+  # 1.5x makes congestion more prominent, giving toll policy more room to optimize
+  capacity_scale: 1.5
+  
+# Power grid parameters
+power_grid:
+  # PV locations (PDN nodes)
+  pv_nodes: [9, 12]
+  
+  # Power flow model selection
+  # Options:
+  #   - "distflow": Complete DistFlow equations with branch power flow (recommended for accuracy)
+  #   - "simplified": Fast simplified model with ~4% fixed loss (faster, for training)
+  power_flow_model: "distflow"
+  load_data_unit: 'MW'
+  
+# Reward function parameters
+reward:
+  e_bar: 0.05  # MWh per vehicle
+  mu: 5.0  # $/hour, congestion weight (reduced from 15.0 after fixing congestion formula)
+  carbon_price: 5.0  # $/ton (reduced from 100.0 to lower carbon cost)
+  emission_quad: 0.001689  # quadratic coefficient
+  emission_linear: 0.897  # linear coefficient
+  
+# Action space
+action:
+  # Power grid action (charging price offset)
+  price_offset_min: -10.0  # $/MWh
+  price_offset_max: 10.0  # $/MWh
+  
+  # Traffic network action (congestion toll)
+  toll_min: 0.0  # $
+  toll_max: 5.0  # $
+
+# SAC hyperparameters
+sac:
+  actor_lr: 5.0e-5  # Restored for faster learning (linear elasticity is stable)
+  critic_lr: 3.0e-4  # Restored for faster learning
+  gamma: 0.99
+  tau: 0.005
+  target_entropy: -2  # negative of action dimension (fixed, no decay)
+  auto_alpha: true
+  alpha_lr: 3.0e-4  # Restored for faster learning
+  
+  # Learning rate scheduler (DISABLED - not beneficial for deterministic environment)
+  use_lr_scheduler: false
+  lr_scheduler_type: "step"  # Options: "step", "exponential", "cosine"
+  lr_step_size: 500          # For step scheduler: decay every N episodes
+  lr_gamma: 0.5              # Decay factor (lr = lr * gamma)
+  lr_decay_start: 800        # Start decay after this episode
+  min_lr: 1.0e-5             # Minimum learning rate
+  
+  # Gradient clipping (ENABLED - prevent gradient explosion)
+  use_gradient_clipping: true
+  max_grad_norm: 5.0
+  
+  # TD3-style delayed policy update
+  use_policy_delay: true  # Enable/disable delayed policy update
+  policy_delay: 2  # Update actors every N critic updates (reduces oscillation)
+  
+  # Network architecture
+  hidden_dims: [256, 256]
+  embedding_dim: 64
+  
+# Training parameters
+training:
+  total_episodes: 1500
+  episode_length: 96  # 96 steps per day (15-min resolution)
+  batch_size: 256
+  replay_buffer_size: 1000000  # Increased for longer episodes (96 steps vs 24)
+  warmup_steps: 80000  # Increased for longer episodes
+  gradient_steps_per_env_step: 2
+  eval_interval: 10  # Evaluation interval (episodes) - same for all methods
+  
+  # Sliding window replay (only use data from recent policies)
+  use_sliding_window: false  # Enable/disable sliding window replay
+  replay_window_size: 200000  # Only sample from recent 200k transitions
+  
+# Federated learning parameters
+federated:
+  # Differential privacy
+  dp_noise_std: 0.5  # N(0, σ²) initial noise standard deviation
+  dp_use_clip: true  # Enable embedding L2 clipping before adding DP noise
+  dp_clip_norm: 5.0   # L2 norm bound for embeddings (only used if dp_use_clip=true)
+  # Critic embedding noise control: "fresh" | "fixed_per_step" | "none"
+  critic_noise_mode: "fresh"
+  critic_noise_seed: 100  # Base seed used when critic_noise_mode="fixed_per_step"
+  # Target network noise control: "fresh" | "fixed_per_step" | "none"
+  target_noise_mode: "fresh"
+  target_noise_seed: 100  # Base seed used when target_noise_mode="fixed_per_step"
+  
+  # Noise decay (annealing) - reduces noise over training for stability
+  use_noise_decay: false           # Enable noise decay
+  noise_decay_start: 800          # Start decay after this episode
+  noise_decay_rate: 0.5           # Decay factor: noise *= decay_rate every noise_decay_episodes
+  noise_decay_episodes: 500       # Decay interval (episodes)
+  min_noise_std: 0.05             # Minimum noise std (floor)
+  
+  # EMA for stability
+  ema_rho: 0.02  # [0.01, 0.05]
+  use_ema: true  # Whether to use EMA stabilization
+  
+  # Stop gradient for privacy protection
+  use_stop_gradient: false
+
+# VFL-SAC-New parameters (Q-value fusion instead of embedding fusion)
+# Key advantage: noise is added to 1D Q-values instead of 64D embeddings
+federated_new:
+  # Enable/disable DP path (fallback). HE-based revision uses no DP by default.
+  use_dp: false
+
+  # Differential privacy for Q-values
+  # Since Q-values are 1D, much lower noise is needed
+  dp_noise_std: 0.1  # Noise std relative to q_scale (10% noise)
+  q_scale: 10.0      # Expected scale of Q-values
+  
+  # Q-value mixing type: "sum" | "weighted" | "mlp" | "bilinear"
+  mixing_type: "bilinear"
+  mixer_hidden_dim: 64
+  bilinear_rank: 4
+
+  # Periodic synchronization interval K
+  sync_interval: 20
+  
+  # Noise control (same as original VFL)
+  critic_noise_mode: "fixed_per_step"
+  critic_noise_seed: 100
+  target_noise_mode: "fixed_per_step"
+  target_noise_seed: 100
+  
+  # Noise decay
+  use_noise_decay: false  # DISABLED - keep noise constant for stability
+  noise_decay_start: 800
+  noise_decay_rate: 0.5
+  noise_decay_episodes: 500
+  min_noise_std: 0.01  # Can be much lower since Q-values are 1D
+
+# Normalization and scaling
+normalization:
+  normalize_states: true
+  reward_scale_min: -12.5  # Restored to original stable values
+  reward_scale_max: 12.5
+
+# Demand elasticity (price response)
+demand_elasticity:
+  # Enable demand elasticity
+  enable: false  # DISABLED - back to deterministic demand
+  
+  # EV demand elasticity to charging price
+  ev_price_elasticity: -0.5    # Negative = demand decreases with price
+  ev_base_price: 150.0          # Reference price ($/MWh)
+  
+  # GV demand elasticity to congestion toll
+  gv_toll_elasticity: -0.3      # GV avoid tolled roads
+  
+  # Minimum demand ratio (even at very high prices)
+  min_demand_ratio: 0.3         # At least 30% demand remains
+
+# Uncertainty (stochastic environment)
+# DISABLED: All uncertainty sources turned off for baseline comparison
+uncertainty:
+  # OD demand uncertainty
+  demand_uncertainty: false     # DISABLED
+  demand_noise_std: 0.2         # 20% standard deviation
+  demand_noise_type: 'multiplicative'  # 'multiplicative' or 'additive'
+  
+  # Renewable energy uncertainty (weather effects)
+  renewable_uncertainty: false  # DISABLED
+  weather_probabilities: [0.5, 0.3, 0.2]  # Sunny, Cloudy, Rainy
+  weather_factors: [1.0, 0.7, 0.3]        # PV output multipliers
+  
+  # Household load uncertainty
+  load_uncertainty: false       # DISABLED
+  load_noise_std: 0.1           # 10% standard deviation
+  
+  # Equipment failure (optional, disabled by default)
+  equipment_failure: false
+  failure_rate: 0.05            # 5% probability per episode
+  
+  # Random seed control
+  use_fixed_seed: false         # Set true for reproducible experiments
+  random_seed: 42

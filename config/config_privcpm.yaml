@@ -1,0 +1,151 @@
+# config_privcpm.yaml — PrivCPM-aligned reward formulation
+# Key change from config_paper.yaml:
+#   reward.formulation: privcpm
+#   - Replaces BPR extra delay with ω × total_travel_time (flow-weighted, incl. free-flow)
+#   - Adds power_loss_price × network_loss as PDO cost (PrivCPM Eq.13a)
+#   - Keeps charging_revenue, household_revenue, toll_revenue (user requirement)
+#   - ω=10 $/veh-h matches PrivCPM paper default
+# All other hyperparameters identical to config_paper.yaml
+
+system:
+  base_mva: 10.0
+  base_kv: 12.66
+  base_price: 150.0
+
+environment:
+  episode_length: 96
+  time_resolution: 0.25
+  coupling_constant: 0.05
+
+traffic:
+  lambda_cost: 0.1
+  lambda_time: 0.1
+  eta_cost: 0.4
+  eta_time: 0.4
+  eta_random: 0.2
+  bpr_alpha: 0.15
+  bpr_beta: 4
+
+power_grid:
+  pv_nodes: [9, 12]
+  power_flow_model: distflow
+  load_data_unit: MW
+
+reward:
+  formulation: privcpm
+  e_bar: 0.05
+  mu: 5.0
+  carbon_price: 5.0
+  emission_quad: 0.001689
+  emission_linear: 0.897
+  value_of_time: 0.5
+  power_loss_price: 150.0
+
+action:
+  price_offset_min: -10.0
+  price_offset_max: 10.0
+  toll_min: 0.0
+  toll_max: 5.0
+
+sac:
+  actor_lr: 5.0e-5
+  critic_lr: 3.0e-4
+  gamma: 0.99
+  tau: 0.005
+  target_entropy: -2
+  auto_alpha: true
+  alpha_lr: 3.0e-4
+  use_lr_scheduler: false
+  lr_scheduler_type: step
+  lr_step_size: 500
+  lr_gamma: 0.5
+  lr_decay_start: 1200
+  min_lr: 1.0e-5
+  use_gradient_clipping: true
+  max_grad_norm: 5.0
+  use_policy_delay: true
+  policy_delay: 2
+  hidden_dims: [256, 256]
+  embedding_dim: 64
+
+training:
+  total_episodes: 2500
+  episode_length: 96
+  batch_size: 256
+  replay_buffer_size: 1000000
+  buffer_size: 1000000
+  warmup_steps: 80000
+  gradient_steps_per_env_step: 2
+  gradient_steps: 2
+  eval_interval: 10
+  use_sliding_window: false
+  replay_window_size: 200000
+
+federated:
+  dp_noise_std: 0.5
+  dp_use_clip: true
+  dp_clip_norm: 5.0
+  critic_noise_mode: fresh
+  critic_noise_seed: 100
+  target_noise_mode: fresh
+  target_noise_seed: 100
+  use_noise_decay: false
+  noise_decay_start: 800
+  noise_decay_rate: 0.5
+  noise_decay_episodes: 500
+  min_noise_std: 0.05
+  ema_rho: 0.02
+  use_ema: true
+  use_stop_gradient: false
+
+federated_new:
+  use_dp: false
+  dp_noise_std: 0.1
+  q_scale: 10.0
+  mixing_type: mlp
+  mixer_hidden_dim: 64
+  bilinear_rank: 4
+  sync_interval: 20
+  critic_noise_mode: fixed_per_step
+  critic_noise_seed: 100
+  target_noise_mode: fixed_per_step
+  target_noise_seed: 100
+  use_noise_decay: false
+  noise_decay_start: 800
+  noise_decay_rate: 0.5
+  noise_decay_episodes: 500
+  min_noise_std: 0.01
+  local_rewards: false
+  dp_adaptive: false
+  dp_rho_total: 20.0
+  dp_delta: 1.0e-5
+  dp_sensitivity: 1.0
+  dp_q_clip: 10.0
+  dp_z_min: 0.5
+  dp_z_max: 50.0
+  dp_cmv_beta: 0.01
+  dp_alloc_clip: 4.0
+  dp_budget_lr: 0.3
+
+normalization:
+  normalize_states: true
+  reward_scale_min: -12.5
+  reward_scale_max: 12.5
+  reward_scale_factor: 100.0
+
+demand_elasticity:
+  enable: false
+
+uncertainty:
+  demand_uncertainty: false
+  demand_noise_std: 0.2
+  demand_noise_type: multiplicative
+  renewable_uncertainty: false
+  weather_probabilities: [0.5, 0.3, 0.2]
+  weather_factors: [1.0, 0.7, 0.3]
+  load_uncertainty: false
+  load_noise_std: 0.1
+  equipment_failure: false
+  failure_rate: 0.05
+  use_fixed_seed: false
+  random_seed: 42

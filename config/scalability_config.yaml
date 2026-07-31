@@ -1,0 +1,183 @@
+# FL-SAC Scalability Configuration
+# For 46-node TN and 141-node PDN network
+
+# System parameters
+system:
+  base_mva: 10.0  # MVA
+  base_kv: 12.66  # kV
+  base_price: 150.0  # $/MWh for charging price
+
+# Environment parameters
+environment:
+  episode_length: 96  # 96 steps per day (15-min resolution)
+  time_resolution: 0.25  # hours per step (15 minutes = 0.25 hours)
+  coupling_constant: 0.05  # MWh per vehicle
+  
+# Traffic network parameters
+traffic:
+  # Softmin/logit parameters
+  lambda_cost: 0.1  # cost sensitivity
+  lambda_time: 0.1  # time sensitivity
+  eta_cost: 0.4  # cost-oriented ratio
+  eta_time: 0.4  # time-oriented ratio
+  eta_random: 0.2  # random ratio
+  
+  # BPR function parameters
+  bpr_alpha: 0.15
+  bpr_beta: 4
+  
+# Power grid parameters
+power_grid:
+  # Renewable energy locations (PDN nodes)
+  # Use generator nodes for renewable energy injection
+  # WT (Wind Turbine) nodes: first 3 generator nodes
+  wt_nodes: [11, 14, 32]
+  # PV (Solar) nodes: remaining generator nodes
+  pv_nodes: [52, 68, 95, 130]
+  
+  # Renewable energy configuration
+  has_wind_turbine: true
+  wt_count: 3  # 3 wind turbines
+  pv_count: 4  # 4 PV systems
+  
+  # Power flow model (same as original config for fair comparison)
+  power_flow_model: "distflow"
+  
+  # Data unit configuration
+  # Set to 'MW' if household_P.csv data is already in MW (scalability data)
+  # Set to 'KW' if household_P.csv data is in KW (original data)
+  load_data_unit: 'MW'
+  
+# Reward function parameters
+reward:
+  e_bar: 0.05  # MWh per vehicle
+  mu: 5.0  # $/hour, congestion weight
+  carbon_price: 5.0  # $/ton
+  emission_quad: 0.001689  # quadratic coefficient
+  emission_linear: 0.897  # linear coefficient
+  
+# Action space
+action:
+  # Power grid action (charging price offset)
+  price_offset_min: -10.0  # $/MWh
+  price_offset_max: 10.0  # $/MWh
+  
+  # Traffic network action (congestion toll)
+  toll_min: 0.0  # $
+  toll_max: 5.0  # $
+
+# SAC hyperparameters
+sac:
+  actor_lr: 5.0e-5  # Learning rate for actor
+  critic_lr: 3.0e-4  # Learning rate for critic
+  gamma: 0.99
+  tau: 0.005
+  target_entropy: -2  # negative of action dimension
+  auto_alpha: true
+  alpha_lr: 3.0e-4
+  
+  # Learning rate scheduler (DISABLED)
+  use_lr_scheduler: false
+  lr_scheduler_type: "step"
+  lr_step_size: 500
+  lr_gamma: 0.5
+  lr_decay_start: 800
+  min_lr: 1.0e-5
+  
+  # Gradient clipping (ENABLED)
+  use_gradient_clipping: true
+  max_grad_norm: 5.0
+  
+  # TD3-style delayed policy update
+  use_policy_delay: true
+  policy_delay: 2
+  
+  # Network architecture (same as original for fair comparison)
+  hidden_dims: [256, 256]
+  embedding_dim: 64
+  
+# Training parameters
+training:
+  total_episodes: 1500
+  episode_length: 96
+  batch_size: 256
+  replay_buffer_size: 1000000
+  warmup_steps: 80000
+  gradient_steps_per_env_step: 2
+  eval_interval: 10  # Same as original config
+  
+  # Sliding window replay (DISABLED - same as original config for stability)
+  use_sliding_window: false
+  replay_window_size: 200000
+  
+# Federated learning parameters (old embedding fusion - not used)
+federated:
+  # Differential privacy
+  dp_noise_std: 0.5
+  dp_use_clip: true
+  dp_clip_norm: 5.0
+  critic_noise_mode: "fresh"
+  critic_noise_seed: 100
+  target_noise_mode: "fresh"
+  target_noise_seed: 100
+  
+  # Noise decay
+  use_noise_decay: false
+  noise_decay_start: 800
+  noise_decay_rate: 0.5
+  noise_decay_episodes: 500
+  min_noise_std: 0.05
+  
+  # EMA for stability
+  ema_rho: 0.02
+  use_ema: true
+  
+  # Stop gradient for privacy protection
+  use_stop_gradient: false
+
+# VFL-SAC-New parameters (Q-value fusion - this is the actual VFL-SAC used)
+# Must match config/config.yaml federated_new section for fair comparison
+federated_new:
+  dp_noise_std: 0.1       # Same as original experiment (was missing, caused 0.5 fallback!)
+  q_scale: 10.0
+  mixing_type: "mlp"
+  mixer_hidden_dim: 64
+  critic_noise_mode: "fixed_per_step"
+  critic_noise_seed: 100
+  target_noise_mode: "fixed_per_step"
+  target_noise_seed: 100
+  use_noise_decay: false   # Disabled for fair comparison with original
+  noise_decay_start: 800
+  noise_decay_rate: 0.5
+  noise_decay_episodes: 500
+  min_noise_std: 0.01
+
+# Normalization and scaling
+normalization:
+  normalize_states: true
+  reward_scale_min: -12.5
+  reward_scale_max: 12.5
+
+# Demand elasticity (price response)
+demand_elasticity:
+  enable: false  # DISABLED
+  ev_price_elasticity: -0.5
+  ev_base_price: 150.0
+  gv_toll_elasticity: -0.3
+  min_demand_ratio: 0.3
+
+# Uncertainty (stochastic environment)
+# DISABLED for baseline comparison
+uncertainty:
+  demand_uncertainty: false
+  demand_noise_std: 0.2
+  demand_noise_type: 'multiplicative'
+  renewable_uncertainty: false
+  weather_probabilities: [0.5, 0.3, 0.2]
+  weather_factors: [1.0, 0.7, 0.3]
+  load_uncertainty: false
+  load_noise_std: 0.1
+  equipment_failure: false
+  failure_rate: 0.05
+  use_fixed_seed: false
+  random_seed: 42

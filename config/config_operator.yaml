@@ -1,0 +1,170 @@
+system:
+  base_mva: 10.0
+  base_kv: 12.66
+  base_price: 150.0
+environment:
+  episode_length: 96
+  time_resolution: 0.25
+  coupling_constant: 0.05
+traffic:
+  lambda_cost: 0.1
+  lambda_time: 0.1
+  eta_cost: 0.4
+  eta_time: 0.4
+  eta_random: 0.2
+  bpr_alpha: 0.15
+  bpr_beta: 4
+power_grid:
+  pv_nodes:
+  - 9
+  - 12
+  power_flow_model: distflow
+  load_data_unit: MW
+reward:
+  e_bar: 0.05
+  mu: 5.0
+  carbon_price: 5.0
+  # Penalty/barrier realization of the hard voltage constraint (0.95-1.05 p.u.).
+  # 10x the original (was 1000). With per-step revenue ~50-100, a 0.01 p.u.
+  # violation costs 100/step — already economically irrational. Higher values
+  # (e.g. 200000) create 100x reward dynamic range that corrupts RL scalers.
+  voltage_penalty_coef: 1.0
+  emission_quad: 0.001689
+  emission_linear: 0.897
+  congestion_cap: 50.0
+  formulation: operator_split
+  value_of_time: 5.0
+  travel_time_cap: 120.0
+action:
+  price_offset_min: -30.0
+  price_offset_max: 30.0
+  toll_min: 0.0
+  toll_max: 5.0
+sac:
+  actor_lr: 5.0e-05
+  critic_lr: 0.0003
+  gamma: 0.99
+  tau: 0.005
+  target_entropy: -2
+  auto_alpha: true
+  alpha_lr: 0.0003
+  use_lr_scheduler: false
+  lr_scheduler_type: step
+  lr_step_size: 500
+  lr_gamma: 0.5
+  lr_decay_start: 1200
+  min_lr: 1.0e-05
+  use_gradient_clipping: true
+  max_grad_norm: 5.0
+  use_policy_delay: true
+  policy_delay: 2
+  hidden_dims:
+  - 256
+  - 256
+  embedding_dim: 64
+training:
+  total_episodes: 2500
+  episode_length: 96
+  batch_size: 256
+  replay_buffer_size: 1000000
+  warmup_steps: 80000
+  gradient_steps_per_env_step: 1
+  gradient_steps: 1
+  eval_interval: 10
+  use_sliding_window: false
+  replay_window_size: 200000
+federated:
+  dp_noise_std: 0.5
+  dp_use_clip: true
+  dp_clip_norm: 5.0
+  critic_noise_mode: fresh
+  critic_noise_seed: 100
+  target_noise_mode: fresh
+  target_noise_seed: 100
+  use_noise_decay: false
+  noise_decay_start: 800
+  noise_decay_rate: 0.5
+  noise_decay_episodes: 500
+  min_noise_std: 0.05
+  ema_rho: 0.02
+  use_ema: true
+  use_stop_gradient: false
+federated_new:
+  use_dp: false
+  dp_noise_std: 0.1
+  q_scale: 10.0
+  mixing_type: mlp
+  mixer_hidden_dim: 64
+  bilinear_rank: 4
+  sync_interval: 20
+  critic_noise_mode: fixed_per_step
+  critic_noise_seed: 100
+  target_noise_mode: fixed_per_step
+  target_noise_seed: 100
+  use_noise_decay: false
+  noise_decay_start: 800
+  noise_decay_rate: 0.5
+  noise_decay_episodes: 500
+  min_noise_std: 0.01
+  # --- paper-aligned per-operator local rewards ---
+  # Each local critic is trained on its own operator reward (r_pdn / r_tn); the
+  # MLP mixer (global critic) is trained on social welfare = r_pdn + r_tn and
+  # provides the coordination signal to both actors.
+  local_rewards: true
+  # --- privacy budget constraint + KKT spatio-temporal allocation ---
+  # The cross-operator releases are the 1-D local Q-values fused by the mixer.
+  # A fixed per-episode zCDP budget rho_total is split across the per-step releases
+  # by the convex KKT program min sum g_t^2 Delta^2 /(2 rho_t) s.t. sum rho_t <= rho_total,
+  # whose closed-form solution is rho_t proportional to CMV_t, where
+  # CMV_t = mean|dQ_g/dq| is the global value's sensitivity to each operator's release.
+  dp_adaptive: true
+  dp_rho_total: 20.0         # total per-episode zCDP budget (sum over releases)
+  dp_delta: 1.0e-5           # delta for (eps, delta) reporting
+  dp_sensitivity: 1.0        # L2 sensitivity Delta of a clipped local Q release
+  dp_q_clip: 10.0            # clip local Q to [-dp_q_clip, dp_q_clip] => bounds Delta
+  dp_z_min: 0.5              # min noise multiplier z=sigma/Delta (max budget spend)
+  dp_z_max: 50.0             # max noise multiplier (min budget spend)
+  dp_cmv_beta: 0.01          # EMA decay for the CMV baseline
+  dp_alloc_clip: 4.0         # clip per-release allocation deviation from average
+  dp_budget_lr: 0.3          # integral-controller gain to hit rho_total
+lagrangian:
+  enabled: true
+  lambda_v_init: 1.0
+  lambda_b_init: 1.0
+  dual_lr: 0.05
+  lambda_max: 500.0
+  c_v_scale: 10000.0
+  c_b_scale: 10.0
+normalization:
+  normalize_states: true
+  reward_scale_min: -12.5
+  reward_scale_max: 12.5
+  # Constant divisor for reward scaling. All trainers (VFL-New, CTDE, Independent)
+  # divide every reward stream by this factor so SAC sees rewards of order ~1.
+  # Typical per-step social welfare is 50-100, so 100.0 gives scaled ≈ 0.5-1.0.
+  reward_scale_factor: 100.0
+demand_elasticity:
+  enable: true
+  ev_price_elasticity: -0.5
+  ev_base_price: 150.0
+  gv_toll_elasticity: -0.3
+  min_demand_ratio: 0.3
+uncertainty:
+  demand_uncertainty: true
+  demand_noise_std: 0.2
+  demand_noise_type: multiplicative
+  renewable_uncertainty: false
+  weather_probabilities:
+  - 0.5
+  - 0.3
+  - 0.2
+  weather_factors:
+  - 1.0
+  - 0.7
+  - 0.3
+  load_uncertainty: false
+  load_noise_std: 0.1
+  equipment_failure: false
+  failure_rate: 0.05
+  use_fixed_seed: false
+  random_seed: 42
