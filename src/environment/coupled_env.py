@@ -473,7 +473,7 @@ class CoupledEnvironment:
             travel_cost = self.value_of_time * total_travel_time * dt
             carbon_cost_pdn = carbon_emission_energy * self.carbon_price * dt
             carbon_cost_tn = carbon_emission_gv * self.carbon_price * dt
-            toll_revenue = float(tn_info.get('toll_revenue', 0.0)) * dt
+            toll_revenue = float(tn_info.get('toll_revenue', 0.0))  # already $/step
             r_pdn = total_revenue - total_gen_cost - carbon_cost_pdn - voltage_violation
             r_tn = toll_revenue - travel_cost - carbon_cost_tn
             return r_pdn + r_tn - queue_penalty
@@ -493,7 +493,7 @@ class CoupledEnvironment:
             power_loss_mw = power_loss_pu * base_mva
             power_loss_cost = self.power_loss_price * power_loss_mw * dt
 
-            toll_revenue = float(tn_info.get('toll_revenue', 0.0)) * dt
+            toll_revenue = float(tn_info.get('toll_revenue', 0.0))  # already $/step
 
             reward = (total_revenue + toll_revenue
                       - total_gen_cost
@@ -503,6 +503,23 @@ class CoupledEnvironment:
                       - voltage_violation
                       - queue_penalty)
             return reward
+
+        if self.reward_formulation == 'transfer_neutral':
+            # Transfer-neutral system-cost objective. Charging/household/toll
+            # revenue are operator income (internal transfers) that do not create
+            # social value, so they are excluded. Maximizing this is equivalent to
+            # minimizing the real system cost: generation + energy purchase + user
+            # travel time + network losses + carbon + voltage/branch violations +
+            # unserved/queue. This is the honest, non-inflated objective.
+            total_travel_time = tn_info.get('total_travel_time', 0.0)
+            if self.travel_time_cap is not None:
+                total_travel_time = min(float(total_travel_time), self.travel_time_cap)
+            travel_cost = self.value_of_time * total_travel_time * dt
+            power_loss_pu = pdn_info.get('power_loss', 0.0)
+            base_mva = self.config.get('system', {}).get('base_mva', 10.0)
+            power_loss_cost = self.power_loss_price * (power_loss_pu * base_mva) * dt
+            return -(total_gen_cost + travel_cost + power_loss_cost
+                     + carbon_cost + voltage_violation + queue_penalty)
 
         # Legacy social welfare (includes both EV charging and household revenue)
         reward = total_revenue - total_gen_cost - congestion_cost - carbon_cost - voltage_violation - queue_penalty
@@ -542,7 +559,7 @@ class CoupledEnvironment:
         travel_cost = self.value_of_time * total_travel_time * dt
         carbon_cost_pdn = carbon_emission_energy * self.carbon_price * dt
         carbon_cost_tn = carbon_emission_gv * self.carbon_price * dt
-        toll_revenue = float(tn_info.get('toll_revenue', 0.0)) * dt
+        toll_revenue = float(tn_info.get('toll_revenue', 0.0))  # already $/step
         r_pdn = total_revenue - local_gen_cost - grid_purchase_cost - carbon_cost_pdn - voltage_violation
         r_tn = toll_revenue - travel_cost - carbon_cost_tn
         social_welfare = r_pdn + r_tn
@@ -577,6 +594,14 @@ class CoupledEnvironment:
             'r_pdn': r_pdn,
             'r_tn': r_tn,
             'social_welfare': social_welfare,
+            # Transfer payments (operator income, NOT social value) vs real cost.
+            # transfer_revenue = money moving between parties (no value created).
+            # real_social_cost = actual resource consumption / externalities.
+            'transfer_revenue': total_revenue + toll_revenue,
+            'real_social_cost': (local_gen_cost + grid_purchase_cost + travel_cost
+                                 + power_loss_cost + carbon_cost + congestion_cost
+                                 + voltage_violation
+                                 + pdn_info.get('branch_violation', 0.0)),
 
             # Additional info
             'carbon_emission': carbon_emission * dt,

@@ -478,7 +478,7 @@ class TrafficNetwork:
                 self.current_flows.link_flows * self.current_flows.link_times)),
             'congestion_index': self._compute_congestion_index(),
             'charging_flows': self.current_flows.charging_link_flows.copy(),
-            'toll_revenue': self._compute_toll_revenue(),
+            'toll_revenue': self._compute_toll_revenue() * self.time_resolution,
             'required_charging_demand': float(
                 getattr(self, 'current_required_charging_demand', 0.0)
             ),
