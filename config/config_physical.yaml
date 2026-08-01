@@ -57,3 +57,11 @@ action:
   price_offset_max: 10.0
   toll_min: 0.0               # $（TN 拥堵费）
   toll_max: 10.0
+
+uncertainty:
+  # 关闭所有随机性 -> 确定性物理仿真（可复现）。需要压力测试时再单独开启。
+  demand_uncertainty: false
+  renewable_uncertainty: false
+  load_uncertainty: false
+  equipment_failure: false
+  use_fixed_seed: false
