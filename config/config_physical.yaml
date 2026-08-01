@@ -19,6 +19,7 @@ traffic:
   eta_random: 0.2
   bpr_alpha: 0.15
   bpr_beta: 4
+  bpr_time_cap_mult: 10.0   # BPR 时间封顶（最大 10× 自由流），防止极端需求下 (flow/cap)^4 爆炸
   k_paths: 5
   capacity_scale: 1.0
   ev_demand_scale: 1.5       # EV 充电负荷；与 MSA+EV无功+行程omega+PDN服务上限联合标定（电压可行、cap 峰值触发）

@@ -139,6 +139,9 @@ class TrafficNetwork:
         # equilibrium (flow <-> travel-time fixed point). 1 = legacy one-shot
         # assignment on lagged times; >=6 approximates a proper equilibrium.
         self.msa_iterations = int(traffic_config.get('msa_iterations', 6))
+        # BPR travel-time cap as a multiple of free-flow time (roads queue past
+        # saturation instead of giving unbounded time). 0 = no cap.
+        self.bpr_time_cap_mult = float(traffic_config.get('bpr_time_cap_mult', 10.0))
         # Hours per decision step (shared with coupled_env); needed by the
         # finite-capacity queue update.
         self.time_resolution = float(
@@ -817,7 +820,13 @@ class TrafficNetwork:
             return t0
         
         ratio = flow / capacity
-        return t0 * (1 + self.bpr_alpha * (ratio ** self.bpr_beta))
+        t = t0 * (1 + self.bpr_alpha * (ratio ** self.bpr_beta))
+        # Cap at a multiple of free-flow time. Beyond saturation a road
+        # queues / spills back rather than yielding unbounded travel time; the
+        # raw (flow/cap)^4 term would otherwise explode under extreme demand.
+        if self.bpr_time_cap_mult > 0:
+            t = min(t, t0 * self.bpr_time_cap_mult)
+        return t
     
     def _mgk_waiting_time(self, arrival_rate: float, service_time: float, 
                           num_servers: int) -> float:
