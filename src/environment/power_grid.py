@@ -339,6 +339,17 @@ class PowerGrid:
             self.downstream_nodes[node].add(node)
             for child in self.children[node]:
                 self.downstream_nodes[node].update(self.downstream_nodes[child])
+
+        # Cumulative per-unit resistance from the slack (root) to each node
+        # along the radial path. The marginal voltage drop per pu-MW of load
+        # injected at node n is approximately cumulative_r[n] (LinDistFlow).
+        # Used by the PDN service-cap coupling (voltage headroom -> max FCS load).
+        self.cumulative_r = np.zeros(self.num_nodes, dtype=np.float64)
+        for node in self.bfs_order:
+            parent = self.parent[node]
+            if parent is not None and (parent, node) in self.branch_info:
+                _, r_pu, _ = self.branch_info[(parent, node)]
+                self.cumulative_r[node] = self.cumulative_r[parent] + r_pu
         
         # Branch power limits
         if self.branch_limit_mw is not None:

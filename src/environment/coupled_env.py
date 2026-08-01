@@ -138,6 +138,9 @@ class CoupledEnvironment:
         self.terminal_unserved_energy_price = reward_config.get(
             'terminal_unserved_energy_price', 0.0
         )
+        # PDN service-cap floor: node voltage at/under which a station's charging
+        # service is fully capped by the grid (bidirectional coupling).
+        self.pdn_cap_floor = float(reward_config.get('pdn_cap_floor', 0.90))
         
         action_config = self.config.get('action', {})
         self.base_price = self.config.get('system', {}).get('base_price', 150.0)
@@ -247,13 +250,26 @@ class CoupledEnvironment:
         # Get EV charging demand for power grid
         ev_charging_demand = self.traffic_network.get_charging_demand()
         
-        # Step power grid
+        # Step power grid (tentative, with plug-capped EV demand)
         pdn_obs, pdn_info = self.power_grid.step(
             charging_prices=charging_prices,
             ev_charging_demand=ev_charging_demand,
             time_step=self.current_step
         )
-        
+
+        # PDN service cap (bidirectional coupling). If a station's PDN node
+        # voltage is below the limit, the grid cannot physically deliver that
+        # much charging power, so the PDN restricts the station's service to
+        # what the local voltage headroom allows. Refused EVs return to the TN
+        # queue (-> unserved). EV charging is the TN<->PDN carrier. Then re-step
+        # the power grid with the PDN-capped demand for accurate voltages.
+        ev_charging_demand = self._apply_pdn_service_cap(ev_charging_demand)
+        pdn_obs, pdn_info = self.power_grid.step(
+            charging_prices=charging_prices,
+            ev_charging_demand=ev_charging_demand,
+            time_step=self.current_step
+        )
+
         # Compute shared reward
         reward = self._compute_reward(
             charging_prices=charging_prices,
@@ -286,6 +302,36 @@ class CoupledEnvironment:
         
         return pdn_obs, tn_obs, reward, done, info
     
+    def _apply_pdn_service_cap(self, ev_demand: np.ndarray) -> np.ndarray:
+        """Cap each FCS's charging service by its PDN voltage headroom.
+
+        When an FCS node voltage is below the lower limit, the grid cannot
+        physically support that station's charging load, so the PDN restricts
+        service proportionally to the severity of the undervoltage (linear from
+        no cap at v_min to full cap at v_floor). Refused EVs return to the TN
+        queue (-> unserved). This is the PDN->TN half of the bidirectional EV-
+        charging coupling. No-op when dynamic queues are off.
+        """
+        if not self.traffic_network.dynamic_station_queues:
+            return ev_demand
+        pg = self.power_grid
+        v_raw = getattr(pg.current_state, 'voltage_raw', None)
+        if v_raw is None:
+            return ev_demand
+        v_min = pg.v_min
+        v_floor = self.pdn_cap_floor  # voltage at/under which service is fully capped
+        served = np.asarray(ev_demand, dtype=np.float64)
+        caps = served.copy()
+        for s, pdn_node in enumerate(pg.fcs_pdn_nodes):
+            idx = pg.node_to_idx[pdn_node]
+            v = float(v_raw[idx])
+            if v < v_min:
+                frac = (v - v_floor) / max(v_min - v_floor, 1e-9)
+                frac = min(max(frac, 0.0), 1.0)
+                caps[s] = served[s] * frac
+        self.traffic_network.apply_pdn_service_caps(caps)
+        return caps.astype(ev_demand.dtype)
+
     def _process_pdn_action(self, action: np.ndarray) -> np.ndarray:
         """
         Process power grid action to charging prices.

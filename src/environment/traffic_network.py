@@ -425,6 +425,7 @@ class TrafficNetwork:
             num_stations, dtype=np.float64
         )
         self.current_required_charging_demand = 0.0
+        self.current_pdn_refused_rate = np.zeros(num_stations, dtype=np.float64)
 
         return self.get_observation()
     
@@ -543,6 +544,27 @@ class TrafficNetwork:
         self.station_arrival_rate = arrivals
         self.station_served_rate = served
         self.station_waiting_hours = waiting
+
+    def apply_pdn_service_caps(self, caps_veh_h: np.ndarray) -> None:
+        """Impose per-station service caps derived from PDN voltage headroom.
+
+        When the grid cannot support a station's charging load (node voltage
+        below limit), the PDN restricts how many EVs that station may serve.
+        The refused EVs return to the station queue (carry to the next step or
+        become unserved). This is the PDN->TN half of the bidirectional EV-
+        charging coupling. Only active with dynamic_station_queues.
+        """
+        if not self.dynamic_station_queues:
+            return
+        caps = np.asarray(caps_veh_h, dtype=np.float64)
+        refused = np.maximum(self.station_served_rate - caps, 0.0)
+        self.station_served_rate = np.minimum(self.station_served_rate, caps)
+        # Refused EVs go back into the queue (stateful debt -> future serving
+        # or terminal unserved).
+        self.station_queue_vehicles = (
+            self.station_queue_vehicles + refused * self.time_resolution
+        )
+        self.current_pdn_refused_rate = refused
 
     def _mgk_waiting_time(self, lam: float, service_time: float,
                           num_servers: int) -> float:
