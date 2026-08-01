@@ -33,6 +33,7 @@ power_grid:
   power_flow_model: distflow
   load_data_unit: MW
   load_scale: 0.35          # 居民负荷降到 IEEE-33 设计水平（~3.5MW），避免电压崩溃
+  dg_fraction: 0.2          # DG 最多供 20% 需求，其余由主网（slack）供电，使 EV 负荷经馈线产生压降（EV-Vviol 正相关）
   # 电压/支路约束（物理硬限，越限计入 reward 与 info）
   voltage_penalty_coef: 1000.0
 

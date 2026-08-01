@@ -156,6 +156,15 @@ class PowerGrid:
         # keeps voltage in a realistic, stressable range ([0.90, 1.0]).
         self.load_scale = float(power_grid_config.get('load_scale', 1.0))
 
+        # DG dispatch cap as a fraction of total active demand. With full merit-
+        # order dispatch the DG capacity (>demand) absorbs the entire load and
+        # the slack imports ~0, so EV charging never stresses the feeder and the
+        # EV->voltage coupling is lost (even inverted by local DG injection).
+        # Capping DG to a fraction of demand forces the main grid (slack) to
+        # supply the balance, so EV charging load flows through the feeder and
+        # produces a physical voltage drop.
+        self.dg_fraction = float(power_grid_config.get('dg_fraction', 1.0))
+
         # Voltage limits (per-unit)
         self.v_min = 0.95
         self.v_max = 1.05
@@ -527,9 +536,13 @@ class PowerGrid:
         p_gen = np.zeros(self.num_generators)  # P^{dg} for each generator (MW)
         q_gen = np.zeros(self.num_generators)  # Q^{dg} for each generator (MVar)
         
-        remaining_p_demand = max(0, total_p_demand)
+        total_p = max(0.0, total_p_demand)
+        # DG may supply at most dg_fraction of demand; the remainder is imported
+        # from the main grid (slack) so EV charging load flows through the
+        # feeder and produces a physical voltage drop.
+        remaining_p_demand = self.dg_fraction * total_p
         remaining_q_demand = max(0, total_q_demand)
-        
+
         # Sort generators by marginal cost
         gen_order = np.argsort(gen_data.cost_b)
         
@@ -562,8 +575,8 @@ class PowerGrid:
             remaining_p_demand -= p_gen[i]
             remaining_q_demand -= q_gen[i]
         
-        # Power from main grid P^g (slack bus)
-        p_grid_purchase = max(0, remaining_p_demand)
+        # Power from main grid P^g (slack bus): supplies all demand not met by DG.
+        p_grid_purchase = max(0.0, total_p - float(np.sum(p_gen)))
         
         # ===== Step 3: Backward Sweep - Compute Branch Power Flow P^l, Q^l =====
         branch_p_flow = np.zeros(self.num_branches)  # P^l_{ij} (MW)
