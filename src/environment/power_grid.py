@@ -165,6 +165,12 @@ class PowerGrid:
         # produces a physical voltage drop.
         self.dg_fraction = float(power_grid_config.get('dg_fraction', 1.0))
 
+        # EV charger power factor (<1): fast chargers draw reactive power,
+        # Q = P * tan(acos(pf)). Precompute the factor.
+        ev_pf = float(power_grid_config.get('ev_pf', 0.95))
+        ev_pf = min(max(ev_pf, 0.01), 0.999)
+        self.ev_q_factor = float(np.tan(np.arccos(ev_pf)))
+
         # Voltage limits (per-unit)
         self.v_min = 0.95
         self.v_max = 1.05
@@ -525,11 +531,13 @@ class PowerGrid:
             p_demand[i] = p_loads[i]
             q_demand[i] = q_loads[i]
         
-        # Add EV charging loads P^{ch}
+        # Add EV charging loads P^{ch} (and reactive draw at pf<1). Real EV
+        # fast-chargers are not unity power factor; they draw Q ~= P*tan(acos(pf)).
         for fcs_idx, pdn_node in enumerate(self.fcs_pdn_nodes):
             if pdn_node in self.node_to_idx:
                 node_idx = self.node_to_idx[pdn_node]
                 p_demand[node_idx] += ev_loads[fcs_idx]
+                q_demand[node_idx] += ev_loads[fcs_idx] * self.ev_q_factor
         
         # Subtract renewable generation P^r
         for i, pv_node in enumerate(self.pv_nodes):
