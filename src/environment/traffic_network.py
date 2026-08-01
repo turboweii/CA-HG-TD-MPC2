@@ -683,17 +683,20 @@ class TrafficNetwork:
         Returns:
             omega: Ratio of EVs needing charging [0, 1]
         """
-        # Simplified: use a fixed ratio or time-dependent
-        # Peak periods (7-9am: steps 28-35, 5-7pm: steps 68-75) have higher charging need
-        # Convert time_step to hour for peak detection
-        hour = (time_step // 4) % 24  # Convert 15-min step to hour
-        
-        if hour in [7, 8, 17, 18]:  # Morning and evening peak hours
-            return 0.4
-        elif hour in [9, 10, 11, 12, 13, 14, 15, 16]:  # Daytime
-            return 0.3
-        else:  # Night/early morning
-            return 0.2
+        # Trip-length-based charging need: the longer the trip, the larger the
+        # share of EVs whose state-of-charge requires a fast-charging stop.
+        # Uses the OD's shortest free-flow path time as the distance proxy.
+        paths = self.od_paths.get((origin, destination, 'EV'), [])
+        trip_min = (
+            min((p.free_flow_time for p in paths), default=0.0) * 60.0
+        )
+        omega = 0.15 + 0.004 * trip_min  # base 15% + scales with trip length
+        omega = min(max(omega, 0.10), 0.70)
+        # Mild commute-peak uplift (more charging demand in rush hours).
+        hour = (time_step // 4) % 24
+        if hour in (7, 8, 17, 18):
+            omega *= 1.2
+        return min(omega, 0.95)
     
     def _assign_flow_to_paths(self, paths: List[PathInfo], demand: float,
                               is_gv: bool = False) -> None:
