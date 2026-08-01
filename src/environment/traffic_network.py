@@ -135,6 +135,10 @@ class TrafficNetwork:
         self.queue_observation_scale = float(
             traffic_config.get('queue_observation_scale', 20.0)
         )
+        # Method of Successive Averages iterations for the stochastic user
+        # equilibrium (flow <-> travel-time fixed point). 1 = legacy one-shot
+        # assignment on lagged times; >=6 approximates a proper equilibrium.
+        self.msa_iterations = int(traffic_config.get('msa_iterations', 6))
         # Hours per decision step (shared with coupled_env); needed by the
         # finite-capacity queue update.
         self.time_resolution = float(
@@ -566,37 +570,6 @@ class TrafficNetwork:
         )
         self.current_pdn_refused_rate = refused
 
-    def _mgk_waiting_time(self, lam: float, service_time: float,
-                          num_servers: int) -> float:
-        """Approximate M/G/K mean waiting time (Erlang-C style).
-
-        Returns 0 when there is no queueing pressure (utilization <= 1).
-        """
-        lam = max(float(lam), 0.0)
-        if lam <= 0.0 or num_servers < 1:
-            return 0.0
-        mean_service = max(float(service_time), 1.0e-9)
-        rho = lam * mean_service / num_servers
-        if rho >= 1.0:
-            # Saturated: return a large but finite waiting time.
-            return 10.0 * mean_service
-        # Erlang-C probability of waiting (M/M/K approximation of M/G/K).
-        a = lam * mean_service
-        erlang_sum = 0.0
-        factorial = 1.0
-        for n in range(num_servers):
-            if n > 0:
-                factorial *= n
-            erlang_sum += a ** n / factorial
-        last_factorial = factorial * num_servers
-        erlang_c = (
-            (a ** num_servers / last_factorial) * (num_servers / (num_servers - a))
-        ) / (erlang_sum + (a ** num_servers / last_factorial)
-             * (num_servers / (num_servers - a)))
-        if not np.isfinite(erlang_c):
-            return 10.0 * mean_service
-        return erlang_c * mean_service / (num_servers / a - 1.0 + 1.0e-9)
-
     def _update_link_costs(self) -> None:
         """Update link monetary costs based on current tolls"""
         self.current_flows.link_costs = np.zeros(self.num_links, dtype=np.float32)
@@ -614,23 +587,47 @@ class TrafficNetwork:
                 self.current_flows.link_costs[charging_link_id] = price * e_bar
     
     def _compute_flow_assignment(self, time_step: int) -> None:
-        """
-        Compute traffic flow assignment using softmin/logit model.
-        
-        Args:
-            time_step: Current time step
+        """Stochastic user equilibrium via Method of Successive Averages.
+
+        Iterates {stochastic assignment on current travel times -> BPR time
+        update -> MSA averaging of flows} so flow and travel times converge to
+        a fixed point (a proper network equilibrium), instead of a one-shot
+        assignment on lagged times. ``msa_iterations`` controls the count.
         """
         od_data = self.data_loader.od_pair_data
         if od_data is None:
             return
-        
+        K = max(1, int(self.msa_iterations))
+        acc_link = np.zeros(self.num_links, dtype=np.float64)
+        acc_gv = np.zeros(self.num_links, dtype=np.float64)
+        for _ in range(K):
+            self._assignment_pass(time_step)
+            acc_link += self.current_flows.link_flows
+            acc_gv += self.current_flows.gv_link_flows
+            # Refresh travel times from this assignment for the next pass.
+            self._update_link_times()
+        self.current_flows.link_flows = (acc_link / K).astype(np.float32)
+        self.current_flows.gv_link_flows = (acc_gv / K).astype(np.float32)
+        # current_required_charging_demand is set inside _assignment_pass and is
+        # flow-independent (omega depends only on time), so the last pass value
+        # is the correct total.
+        self.current_flows.charging_link_flows = np.array([
+            self.current_flows.link_flows[lid] for lid in self.charging_link_ids
+        ], dtype=np.float32)
+        self.current_flows.regular_link_flows = np.array([
+            self.current_flows.link_flows[lid] for lid in self.regular_link_ids
+        ], dtype=np.float32)
+
+    def _assignment_pass(self, time_step: int) -> None:
+        """One stochastic (softmin) assignment pass on the current link times."""
+        od_data = self.data_loader.od_pair_data
         # Reset flows
         self.current_flows.link_flows = np.zeros(self.num_links, dtype=np.float32)
         self.current_flows.gv_link_flows = np.zeros(self.num_links, dtype=np.float32)
         # Required charging demand = sum of omega * EV demand over OD pairs
         # (the inelastic mandatory charging need). Used for the unserved reward.
         self.current_required_charging_demand = 0.0
-        
+
         # Process each OD pair
         for i in range(od_data.num_pairs):
             origin = od_data.origin[i]
@@ -639,27 +636,27 @@ class TrafficNetwork:
             is_ev = od_data.is_ev[i]
             if is_ev:
                 demand = demand * self.ev_demand_scale
-            
+
             vehicle_type = 'EV' if is_ev else 'GV'
             paths_key = (origin, destination, vehicle_type)
-            
+
             if paths_key not in self.od_paths or not self.od_paths[paths_key]:
                 continue
-            
+
             paths = self.od_paths[paths_key]
-            
+
             # EV flow splitting (if EV)
             if is_ev:
                 omega = self._compute_charging_need_ratio(origin, destination, time_step)
                 charging_demand = omega * demand
                 self.current_required_charging_demand += float(charging_demand)
                 non_charging_demand = (1 - omega) * demand
-                
+
                 # Assign charging demand to paths with charging
                 charging_paths = [p for p in paths if p.has_charging]
                 if charging_paths:
                     self._assign_flow_to_paths(charging_paths, charging_demand)
-                
+
                 # Assign non-charging demand to paths without charging
                 non_charging_paths = [p for p in paths if not p.has_charging]
                 if non_charging_paths:
@@ -670,15 +667,6 @@ class TrafficNetwork:
             else:
                 # GV: use all available paths, and track GV flow separately
                 self._assign_flow_to_paths(paths, demand, is_gv=True)
-        
-        # Update charging and regular link flows
-        self.current_flows.charging_link_flows = np.array([
-            self.current_flows.link_flows[lid] for lid in self.charging_link_ids
-        ], dtype=np.float32)
-        
-        self.current_flows.regular_link_flows = np.array([
-            self.current_flows.link_flows[lid] for lid in self.regular_link_ids
-        ], dtype=np.float32)
     
     def _compute_charging_need_ratio(self, origin: int, destination: int, 
                                      time_step: int) -> float:

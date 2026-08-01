@@ -21,7 +21,8 @@ traffic:
   bpr_beta: 4
   k_paths: 5
   capacity_scale: 1.0
-  ev_demand_scale: 5.0       # 放大 EV 需求使充电负荷达总负荷 ~30%（EV 作为显著耦合载体）
+  ev_demand_scale: 3.0       # EV 充粉负荷；与 MSA 均衡+PDN服务上限标定（电压可行、cap 在峰值触发）
+  msa_iterations: 6          # 交通流随机用户均衡（MSA 不动点）迭代次数
   # 动态有限容量 FCS 队列（EV 作为 TN->PDN 载体；PDN 服务上限耦合在 coupled_env）
   dynamic_station_queues: true
   station_capacity_scale: 1.0
