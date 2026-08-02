@@ -244,13 +244,19 @@ class DataLoader:
         to_node = df['line2'].values.astype(int)
         r = df['r'].values.astype(float)
         x = df['x'].values.astype(float)
-        
+
         # Convert to per-unit on the base_mva used by the power-flow solver.
         # branch.csv values (e.g. branch 1-2 r=0.000922) are ~10x too small for
         # the 10 MVA / 12.66 kV base used here (standard IEEE-33 r=0.00922 on a
         # 10 MVA base). Without this correction the voltage drop is negligible
         # (~0.005 pu) and the [0.95, 1.05] voltage constraint can never bind.
-        branch_scale = 10.0
+        # Configurable per dataset: the 141-bus data has ~4x smaller r than
+        # 33-bus, which makes voltage insensitive to load and kills the
+        # coordination value (no station is voltage-fragile); a larger scale
+        # models long suburban feeder runs (physically: weak-end nodes).
+        branch_scale = float(
+            self.env_config.get('power_grid', {}).get('branch_scale', 10.0)
+        )
         r_pu = r * branch_scale
         x_pu = x * branch_scale
         
@@ -301,6 +307,21 @@ class DataLoader:
         service_time_min = df['time'].values.astype(float)
         capacity = df['capcity'].values.astype(int)  # Note: typo in CSV
         pdn_node = df['PDN_node'].values.astype(int)
+
+        # Optional override of the FCS -> PDN node attachment. By default the
+        # CSV attaches stations near the substation (strong nodes), which
+        # weakens the EV-load -> voltage coupling. Overriding to weak (high
+        # cumulative resistance) nodes makes the same charging load produce a
+        # much larger voltage drop, activating the PDN service-cap coupling.
+        override = self.env_config.get('power_grid', {}).get(
+            'fcs_pdn_nodes_override')
+        if override:
+            override = [int(n) for n in override]
+            if len(override) != len(pdn_node):
+                raise ValueError(
+                    f"fcs_pdn_nodes_override length {len(override)} != "
+                    f"num stations {len(pdn_node)}")
+            pdn_node = np.asarray(override, dtype=int)
         
         # Convert time from minutes to hours
         service_time_hours = service_time_min / 60.0
@@ -312,7 +333,8 @@ class DataLoader:
             capacity=capacity
         )
         
-        # Build mappings
+        # Build mappings (uses the possibly-overridden pdn_node; FCSData above
+        # was already constructed with it).
         for i, (tn, pdn) in enumerate(zip(tn_node, pdn_node)):
             self.fcs_tn_to_pdn[tn] = pdn
             self.pdn_to_fcs[pdn] = i
@@ -694,10 +716,17 @@ class DataLoader:
         """
         if self.tn_link_data is None:
             raise ValueError("Must load TN link data first")
-        
+
         tn = self.tn_link_data
-        
-        if symmetric:
+
+        # Optional explicit toll-link selection (original TN_link.csv indices).
+        # Used for the hub-congestion (cordon) design: charging every link into
+        # the hub node 5 forces EVs to route around it, structurally coupling
+        # the TN toll to which stations EVs reach (service-area vs city).
+        override = self.env_config.get('traffic', {}).get('toll_links_override')
+        if override:
+            selected_original_ids = [int(i) for i in override]
+        elif symmetric:
             # ---- Score per *undirected* edge, then add both directions ----
             edge_scores = {}  # (min_node, max_node) -> (best_score, [orig_ids])
             for i in range(tn.num_links):

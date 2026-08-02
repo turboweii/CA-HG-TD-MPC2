@@ -34,9 +34,9 @@ def make_actions(env, mode, rng):
     raise ValueError(f"unknown action mode: {mode}")
 
 
-def run(config, steps, mode, seed):
+def run(config, steps, mode, seed, data_dir="data"):
     rng = np.random.default_rng(seed)
-    env = CoupledEnvironment("data", config)
+    env = CoupledEnvironment(data_dir, config)
     env.reset()
 
     traj = []
@@ -46,11 +46,18 @@ def run(config, steps, mode, seed):
         po, to, reward, done, info = env.step(pa, ta)
         rc = info.get("reward_components", {})
         tn = info.get("traffic", {})
-        e_bar = config.get("environment", {}).get("coupling_constant", 0.05)
-        ev_load_mw = float(np.sum(info.get("ev_demand", np.zeros(1))) * e_bar)
+        # Mean charge energy per EV this step (SOC-dependent individual mean)
+        # x station-level price-response factor.
+        e_bar = info.get("avg_energy_mwh",
+                         config.get("environment", {}).get("coupling_constant", 0.05))
+        ev_demand = info.get("ev_demand", np.zeros(1))
+        pf = info.get("station_price_factors",
+                      np.ones(len(np.atleast_1d(ev_demand))))
+        ev_load_mw = float(np.sum(np.asarray(ev_demand) * pf) * e_bar)
         traj.append({
             "t": t,
-            "min_voltage": float(rc.get("min_voltage", np.nan)),
+            # Unclipped worst-case voltage (min_voltage is clipped to 0.95).
+            "min_voltage": float(rc.get("min_voltage_raw", np.nan)),
             "max_branch_flow_mva": float(rc.get("max_branch_p_flow", np.nan)),
             "required": float(tn.get("required_charging_demand", 0.0)),
             "served": float(tn.get("served_charging_demand", 0.0)),
@@ -93,6 +100,7 @@ def summarize(traj, total_reward):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--config", default="config/config_physical.yaml")
+    p.add_argument("--data", default="data", help="data directory (data or data/scalability_data)")
     p.add_argument("--steps", type=int, default=96)
     p.add_argument("--action", default="neutral", choices=["neutral", "random"])
     p.add_argument("--seed", type=int, default=42)
@@ -100,7 +108,7 @@ def main():
     args = p.parse_args()
 
     cfg = load_config(args.config)
-    traj, total = run(cfg, args.steps, args.action, args.seed)
+    traj, total = run(cfg, args.steps, args.action, args.seed, args.data)
     summarize(traj, total)
     if args.save:
         os.makedirs(os.path.dirname(args.save) or ".", exist_ok=True)

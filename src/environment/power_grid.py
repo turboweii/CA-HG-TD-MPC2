@@ -139,6 +139,9 @@ class PowerGrid:
         self.station_feature_dim = int(
             power_grid_config.get('station_feature_dim', 3)
         )
+        # Deprecated: the aggregate observation now always uses the correct EV
+        # load (get_observation reads current_ev_loads_mw directly). Kept for
+        # config-file compatibility; has no effect.
         self.correct_aggregate_observation = bool(
             power_grid_config.get('correct_aggregate_observation', False)
         )
@@ -461,6 +464,10 @@ class PowerGrid:
             'avg_voltage': np.mean(self.current_state.voltage),
             'min_voltage': np.min(self.current_state.voltage),
             'max_voltage': np.max(self.current_state.voltage),
+            # Unclipped voltage profile (true worst-case; `min_voltage` above is
+            # clipped to v_min and therefore reports 0.95 even when violated).
+            'min_voltage_raw': float(np.min(self.current_state.voltage_raw))
+            if self.current_state.voltage_raw is not None else np.min(self.current_state.voltage),
             # Branch flow results
             **branch_info
         }
@@ -1571,12 +1578,19 @@ class PowerGrid:
     
     def _compute_carbon_emission(self) -> float:
         """
-        Compute carbon emission from generation.
-        
+        Compute carbon emission from local DG generation.
+
         Emission = sum(emission_quad * P_g^2 + emission_linear * P_g)
-        
+
+        Unit note: emission_quad/emission_linear are taken as kg/kWh and
+        kg/kWh per MW respectively, so with P in MW the returned value is
+        numerically equal to tons/hour (0.897 kg/kWh x P MW = 897*P kg/h =
+        0.897*P ton/h). This makes it directly addable to
+        grid_carbon_emission (tons/h) in step() — they are NOT kg and tons
+        mixed.
+
         Returns:
-            Total carbon emission (kg CO2)
+            Total local DG carbon emission (ton/hour, numerically)
         """
         if self.current_state is None:
             return 0.0
@@ -1605,17 +1619,19 @@ class PowerGrid:
         renewable_gen = self._get_renewable_generation()
         p_res = np.sum(renewable_gen) / self.system_config.base_mva
         
-        # EV load
-        if self.correct_aggregate_observation:
-            p_ev = np.sum(self.current_ev_loads_mw) / self.system_config.base_mva
-        elif self.current_state and len(self.current_state.p_load) > self.num_nodes:
-            p_ev = np.sum(self.current_state.p_load[self.num_nodes:])
-        else:
-            p_ev = 0.0
+        # EV load. Computed from the per-FCS loads cached in step() (current
+        # state stores a single merged p_load array, so slicing it cannot
+        # separate EV from household). The old branch sliced p_load[num_nodes:]
+        # and, being dead code, left p_ev permanently 0.
+        p_ev = np.sum(self.current_ev_loads_mw) / self.system_config.base_mva
 
-        # Residential load
+        # Residential load. p_load includes the EV portion (merged at the FCS
+        # nodes), so subtract it to expose pure household load.
         if self.current_state:
-            p_h = np.sum(self.current_state.p_load[:self.num_nodes])
+            p_h = (
+                np.sum(self.current_state.p_load)
+                - np.sum(self.current_ev_loads_mw) / self.system_config.base_mva
+            )
         else:
             p_h = 0.0
 
@@ -1694,9 +1710,10 @@ class PowerGrid:
             Carbon cost ($)
         """
         carbon_price = self.config.get('reward', {}).get('carbon_price', 100.0)  # $/ton
-        emission = self._compute_carbon_emission()  # kg
-        
-        return (emission / 1000) * carbon_price  # Convert kg to tons
+        # _compute_carbon_emission is numerically tons/hour (see its docstring).
+        emission = self._compute_carbon_emission()  # ton/h
+
+        return emission * carbon_price
     
     def get_branch_flow_results(self) -> Optional[BranchFlowResult]:
         """

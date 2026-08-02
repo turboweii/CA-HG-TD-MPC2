@@ -168,6 +168,13 @@ class CoupledEnvironment:
             uncertain_demand = self.uncertainty_manager.sample_demand_uncertainty(base_demand)
             # Update current demand
             self.data_loader.od_pair_data.demand = uncertain_demand
+            # Episode-level demand baseline (after uncertainty, before price/toll
+            # elasticity). Each step's elastic demand is recomputed FROM this
+            # baseline, never from the previous step's already-elastic demand —
+            # otherwise the elasticity multiplier compounds multiplicatively
+            # across steps (e.g. a constant +5% price decays EV demand to ~0
+            # over 96 steps instead of holding a constant response).
+            self._episode_base_demand = uncertain_demand.copy()
         
         # Apply renewable uncertainty (will be used in power_grid.step())
         # Store in power_grid for use during episode
@@ -214,21 +221,23 @@ class CoupledEnvironment:
         charging_prices = self._process_pdn_action(pdn_action)
         tolls = self._process_tn_action(tn_action)
         
-        # Apply demand elasticity (price-responsive demand)
+        # Apply demand elasticity (price-responsive demand).
+        # IMPORTANT (physical realism): EV trip demand is INELASTIC to charging
+        # prices — a driver decides to travel first, then decides where/whether
+        # to charge. So EV demand is NOT multiplied by a price elasticity here;
+        # the price only acts on the STATION choice via the softmin path cost
+        # (price x e_bar on charging links) inside the traffic network. GV trip
+        # demand keeps a toll elasticity (toll changes route/whole-trip cost).
         if self.data_loader.od_pair_data is not None:
-            # Get base demand (with uncertainty already applied)
-            current_demand = self.data_loader.od_pair_data.demand.copy()
-            
-            # Apply price elasticity to EV demand
-            ev_mask = self.data_loader.od_pair_data.is_ev == 1
-            if np.any(ev_mask):
-                ev_base_demand = current_demand[ev_mask]
-                ev_elastic_demand = self.demand_elasticity.apply_ev_price_elasticity(
-                    ev_base_demand, charging_prices
-                )
-                current_demand[ev_mask] = ev_elastic_demand
-            
-            # Apply toll elasticity to GV demand
+            # Start from the episode demand baseline (uncertainty applied at
+            # reset). Never chain from the previous step's already-modified
+            # demand (would compound multiplicatively, see reset()).
+            current_demand = getattr(
+                self, '_episode_base_demand',
+                self.data_loader.od_pair_data.demand.copy(),
+            ).copy()
+
+            # Toll elasticity on GV demand only
             gv_mask = self.data_loader.od_pair_data.is_ev == 0
             if np.any(gv_mask):
                 gv_base_demand = current_demand[gv_mask]
@@ -236,7 +245,7 @@ class CoupledEnvironment:
                     gv_base_demand, tolls
                 )
                 current_demand[gv_mask] = gv_elastic_demand
-            
+
             # Update OD demand with elasticity applied
             self.data_loader.od_pair_data.demand = current_demand
         
@@ -249,11 +258,23 @@ class CoupledEnvironment:
         
         # Get EV charging demand for power grid
         ev_charging_demand = self.traffic_network.get_charging_demand()
-        
-        # Step power grid (tentative, with plug-capped EV demand)
+
+        # This step's mean charge energy per EV (SOC-dependent individuals,
+        # replaces the fixed coupling_constant when computing grid load).
+        self._avg_energy_mwh = getattr(
+            self.traffic_network, 'current_avg_energy_mwh', self.e_bar
+        )
+        # Per-station demand-side price response: an EV at an expensive
+        # station charges less (station choice already responds to price via
+        # softmin; this scales the energy actually drawn and paid for).
+        self._station_pf = self.traffic_network.get_station_price_factors()
+        self.power_grid.coupling_constant = self._avg_energy_mwh
+
+        # Step power grid (tentative, with plug-capped EV demand). The grid
+        # sees the price-responsive ENERGY: served rate x station price factor.
         pdn_obs, pdn_info = self.power_grid.step(
             charging_prices=charging_prices,
-            ev_charging_demand=ev_charging_demand,
+            ev_charging_demand=ev_charging_demand * self._station_pf,
             time_step=self.current_step
         )
 
@@ -264,9 +285,10 @@ class CoupledEnvironment:
         # queue (-> unserved). EV charging is the TN<->PDN carrier. Then re-step
         # the power grid with the PDN-capped demand for accurate voltages.
         ev_charging_demand = self._apply_pdn_service_cap(ev_charging_demand)
+        self.power_grid.coupling_constant = self._avg_energy_mwh
         pdn_obs, pdn_info = self.power_grid.step(
             charging_prices=charging_prices,
-            ev_charging_demand=ev_charging_demand,
+            ev_charging_demand=ev_charging_demand * self._station_pf,
             time_step=self.current_step
         )
 
@@ -295,6 +317,10 @@ class CoupledEnvironment:
             'charging_prices': charging_prices,
             'tolls': tolls,
             'ev_demand': ev_charging_demand,
+            # Mean charge energy per EV this step (MWh, SOC-dependent).
+            'avg_energy_mwh': getattr(self, '_avg_energy_mwh', self.e_bar),
+            # Station-level price-response factors (charge energy at each FCS).
+            'station_price_factors': self._station_pf.copy(),
             'reward_components': self._get_reward_components(
                 charging_prices, ev_charging_demand, tn_info, pdn_info
             )
@@ -303,14 +329,14 @@ class CoupledEnvironment:
         return pdn_obs, tn_obs, reward, done, info
     
     def _apply_pdn_service_cap(self, ev_demand: np.ndarray) -> np.ndarray:
-        """Cap each FCS's charging service by its PDN voltage headroom.
+        """Derate each FCS's charging power by its PDN voltage headroom.
 
-        When an FCS node voltage is below the lower limit, the grid cannot
-        physically support that station's charging load, so the PDN restricts
-        service proportionally to the severity of the undervoltage (linear from
-        no cap at v_min to full cap at v_floor). Refused EVs return to the TN
-        queue (-> unserved). This is the PDN->TN half of the bidirectional EV-
-        charging coupling. No-op when dynamic queues are off.
+        When an FCS node voltage is below the limit, the grid cannot supply
+        the station's full charging power, so the PDN derates it linearly
+        (1.0 at v_min -> 0.0 at v_floor). Derated power means longer charge
+        times -> longer plug occupancy -> queueing (the physical PDN->TN half
+        of the bidirectional coupling; no direct service refusal). Returns the
+        re-computed served rate under the derated power.
         """
         if not self.traffic_network.dynamic_station_queues:
             return ev_demand
@@ -319,18 +345,18 @@ class CoupledEnvironment:
         if v_raw is None:
             return ev_demand
         v_min = pg.v_min
-        v_floor = self.pdn_cap_floor  # voltage at/under which service is fully capped
-        served = np.asarray(ev_demand, dtype=np.float64)
-        caps = served.copy()
+        v_floor = self.pdn_cap_floor  # voltage at/under which charging power -> 0
+        num_stations = len(pg.fcs_pdn_nodes)
+        factors = np.ones(num_stations, dtype=np.float64)
         for s, pdn_node in enumerate(pg.fcs_pdn_nodes):
             idx = pg.node_to_idx[pdn_node]
             v = float(v_raw[idx])
             if v < v_min:
                 frac = (v - v_floor) / max(v_min - v_floor, 1e-9)
                 frac = min(max(frac, 0.0), 1.0)
-                caps[s] = served[s] * frac
-        self.traffic_network.apply_pdn_service_caps(caps)
-        return caps.astype(ev_demand.dtype)
+                factors[s] = frac
+        self.traffic_network.apply_pdn_power_factors(factors)
+        return self.traffic_network.get_charging_demand()
 
     def _process_pdn_action(self, action: np.ndarray) -> np.ndarray:
         """
@@ -359,22 +385,31 @@ class CoupledEnvironment:
     def _process_tn_action(self, action: np.ndarray) -> np.ndarray:
         """
         Process traffic network action to tolls.
-        
+
+        Tolls are one-sided ($0..toll_max): a zero action means NO toll, so the
+        mapping is max(0, action) * toll_max, not the two-sided
+        (action+1)/2*(max-min)+min used for prices. The old symmetric mapping
+        sent a zero action to toll_max/2 (=$5), which is not the neutral
+        "no policy" action and — combined with toll elasticity — quietly
+        decayed GV demand every step.
+
         Args:
             action: Toll values (should be in [-1, 1] from tanh)
-            
+
         Returns:
             Tolls ($)
         """
         # Safety: clip action to expected range
         action = np.clip(action, -1.0, 1.0)
-        
-        # Scale from [-1, 1] to [toll_min, toll_max]
-        tolls = (action + 1) / 2 * (self.toll_max - self.toll_min) + self.toll_min
-        
+
+        # One-sided mapping: action 0 -> no toll, action 1 -> toll_max
+        tolls = self.toll_min + np.maximum(action, 0.0) * (
+            self.toll_max - self.toll_min
+        )
+
         # Additional safety: ensure tolls are in reasonable range
         tolls = np.clip(tolls, 0.0, 20.0)
-        
+
         return tolls
     
     def _compute_reward(self, charging_prices: np.ndarray, ev_demand: np.ndarray,
@@ -398,10 +433,20 @@ class CoupledEnvironment:
         """
         # Time resolution factor (converts /hour to /step)
         dt = self.time_resolution  # e.g., 0.25 for 15-min steps
-        
+
+        # Mean charge energy per EV this step (SOC-dependent individuals),
+        # falls back to the configured e_bar.
+        e_bar = getattr(self, '_avg_energy_mwh', self.e_bar)
+
         # 1a. EV charging revenue: Σ λ_{s,t} * e_{s,t} * dt
-        #     e_{s,t} = e_bar * N_{s,t}, N is vehicles/hour, so multiply by dt
-        ev_charging_revenue = np.sum(charging_prices * self.e_bar * ev_demand) * dt
+        #     e_{s,t} = e_bar * N_{s,t} * price_factor_s (station-level
+        #     demand-side response: at an expensive station EVs charge less),
+        #     N is vehicles/hour, so multiply by dt.
+        pf = getattr(self, '_station_pf',
+                     np.ones(len(np.atleast_1d(ev_demand))))
+        ev_charging_revenue = np.sum(
+            charging_prices * e_bar * ev_demand * pf
+        ) * dt
         
         # 1b. Household electricity revenue: P_h × market_price × dt
         #     Household load (MW) × wholesale market price ($/MWh) × dt = $/step
@@ -442,16 +487,22 @@ class CoupledEnvironment:
         # finite-capacity FCS queues). Unserved charging = required - actually
         # served; queue holding penalizes deferred vehicles; a terminal term
         # charges any queue left at the episode end.
+        # IMPORTANT: use the POST-PDN-cap values. `ev_demand` is the service
+        # rate after the PDN voltage-headroom cap was applied, and the traffic
+        # network's queue already includes vehicles refused by that cap. Using
+        # the pre-cap tn_info values would make the PDN's refusal invisible to
+        # the unserved/queue penalty (the reward would show 0 unserved while
+        # the grid actually refuses most demand).
         required_charging = float(tn_info.get('required_charging_demand', 0.0))
-        served_charging = float(
-            tn_info.get('served_charging_demand', float(np.sum(ev_demand)))
-        )
+        served_charging = float(np.sum(ev_demand))
         unserved_charging = max(0.0, required_charging - served_charging)
         unserved_charging_cost = (
-            getattr(self, 'unserved_energy_price', 0.0) * self.e_bar
+            getattr(self, 'unserved_energy_price', 0.0) * e_bar
             * unserved_charging * dt
         )
-        queue_vehicles = float(tn_info.get('total_queue_vehicles', 0.0))
+        queue_vehicles = float(np.sum(
+            self.traffic_network.station_queue_vehicles
+        ))
         queue_holding_cost = (
             getattr(self, 'queue_holding_price', 0.0) * queue_vehicles * dt
         )
@@ -460,7 +511,7 @@ class CoupledEnvironment:
                 == getattr(self, 'episode_length', 96) - 1):
             terminal_queue_cost = (
                 getattr(self, 'terminal_unserved_energy_price', 0.0)
-                * self.e_bar * queue_vehicles
+                * e_bar * queue_vehicles
             )
         queue_penalty = (
             unserved_charging_cost + queue_holding_cost + terminal_queue_cost
@@ -532,8 +583,14 @@ class CoupledEnvironment:
         # Time resolution factor
         dt = self.time_resolution
         
-        # Revenue components (scaled by dt)
-        ev_charging_revenue = np.sum(charging_prices * self.e_bar * ev_demand) * dt
+        # Revenue components (scaled by dt); e_bar = this step's SOC-dependent
+        # mean charge energy per EV; pf = station-level price response.
+        e_bar = getattr(self, '_avg_energy_mwh', self.e_bar)
+        pf = getattr(self, '_station_pf',
+                     np.ones(len(np.atleast_1d(ev_demand))))
+        ev_charging_revenue = np.sum(
+            charging_prices * e_bar * ev_demand * pf
+        ) * dt
         household_load = pdn_info.get('total_household_load', 0.0)
         market_price = pdn_info.get('market_price', 0.0)
         household_revenue = household_load * market_price * dt
@@ -613,6 +670,8 @@ class CoupledEnvironment:
             'avg_voltage': pdn_info.get('avg_voltage', 1.0),
             'min_voltage': pdn_info.get('min_voltage', 1.0),
             'max_voltage': pdn_info.get('max_voltage', 1.0),
+            # True (unclipped) worst-case voltage; min_voltage is clipped to v_min.
+            'min_voltage_raw': pdn_info.get('min_voltage_raw', 1.0),
             'branch_violation': pdn_info.get('branch_violation', 0.0),
             'max_branch_p_flow': pdn_info.get('max_branch_p_flow', 0.0),
         }

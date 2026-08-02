@@ -118,6 +118,14 @@ class TrafficNetwork:
         # the PDN service-cap coupling can engage.
         self.ev_demand_scale = float(traffic_config.get('ev_demand_scale', 1.0))
 
+        # Amplifier for EV path-choice monetary cost (tolls + charging price).
+        # Tolls sit on regular links that EVs partially use; with the default
+        # softmin mixture the toll signal is diluted, so a TN toll barely moves
+        # the EV charging-load distribution. Weighing EV path cost by >1 makes
+        # the TN action materially change which stations EVs choose, which is
+        # the TN->PDN (load spatial distribution) coupling channel.
+        self.ev_cost_weight = float(traffic_config.get('ev_cost_weight', 1.0))
+
         # Dynamic finite-capacity FCS queues. Under price action there is no
         # capacity-allocation multiplier (m_s == 1): service rate is the fixed
         # installed plug capacity (plugs * station_capacity_scale / service_time).
@@ -146,6 +154,93 @@ class TrafficNetwork:
         # finite-capacity queue update.
         self.time_resolution = float(
             self.config.get('environment', {}).get('time_resolution', 0.25)
+        )
+
+        # --- Individual-EV charging-need model (SOC-based decision) ---
+        # "Should this EV charge?" is decided per virtual vehicle: initial SOC
+        # (uniform draw), trip consumption (free-flow distance x energy rate),
+        # remaining SOC on arrival; charge if below the safety floor, charging
+        # amount = (target - remaining) * battery. Aggregated per OD into a
+        # charge ratio (replaces the old trip-length omega heuristic) and a
+        # mean charge energy (replaces the fixed e_bar).
+        self.ev_battery_kwh = float(traffic_config.get('ev_battery_kwh', 50.0))
+        self.ev_soc_init_min = float(traffic_config.get('ev_soc_init_min', 0.3))
+        self.ev_soc_init_max = float(traffic_config.get('ev_soc_init_max', 1.0))
+        self.ev_energy_per_km = float(
+            traffic_config.get('ev_energy_per_km', 0.2)
+        )
+        self.ev_free_flow_speed_kmh = float(
+            traffic_config.get('ev_free_flow_speed_kmh', 50.0)
+        )
+        self.ev_min_remaining_soc = float(
+            traffic_config.get('ev_min_remaining_soc', 0.15)
+        )
+        self.ev_target_soc = float(traffic_config.get('ev_target_soc', 0.9))
+        self.ev_sample_size = int(traffic_config.get('ev_sample_size', 20))
+        # Demand-side response: charge energy shrinks as price rises above
+        # base (driver charges only what is strictly needed and defers the
+        # rest). beta=2: +6.7% price -> -13% charge energy. This gives the
+        # price instrument real leverage over charge energy (otherwise a
+        # monopoly PDN just raises all prices: inelastic charging demand).
+        self.ev_price_response_beta = float(
+            traffic_config.get('ev_price_response_beta', 2.0)
+        )
+        # Fixed sampling base seed -> identical virtual EVs every run.
+        self._sample_base_seed = int(
+            traffic_config.get('ev_sample_seed', 12345)
+        )
+
+        # --- EV vehicle types (heterogeneous charging behaviour) ---
+        # Each type: {name, share, soc_min, soc_max, battery_kwh (opt),
+        # energy_per_km (opt)}. Per-type SOC distributions produce genuinely
+        # different "must I charge?" outcomes: ride-hailing/logistics start
+        # nearly depleted, long-trip starts full, shopping is mid-range, etc.
+        # Shares are normalized; per-OD samples are split across types.
+        raw_types = traffic_config.get('ev_types', None)
+        if raw_types:
+            shares = np.array([float(t.get('share', 0.0)) for t in raw_types])
+            shares = shares / max(shares.sum(), 1e-9)
+            self.ev_types = [
+                dict(t, share=float(s)) for t, s in zip(raw_types, shares)
+            ]
+        else:
+            self.ev_types = [{
+                'name': 'default', 'share': 1.0,
+                'soc_min': self.ev_soc_init_min, 'soc_max': self.ev_soc_init_max,
+            }]
+
+        # --- Time-of-day traffic baseline (demand curve) ---
+        # demand_curve: [[hour, multiplier], ...] sorted by hour, last entry
+        # closes the day (e.g. [[0,0.3],[7,1.8],[10,1.0],[17,1.6],[20,0.6],[24,0.3]]:
+        # night 30%, morning rush 180%, day 100%, evening rush 160%, late 60%).
+        # Applied to every OD pair's demand in the assignment.
+        self.demand_profile = np.ones(96, dtype=np.float64)
+        curve = traffic_config.get('demand_curve', None)
+        if curve:
+            profile = np.ones(96, dtype=np.float64)
+            hours = [float(c[0]) for c in curve]
+            for i in range(96):
+                hour = i * 0.25
+                for seg in range(len(curve) - 1):
+                    if hours[seg] <= hour < hours[seg + 1]:
+                        profile[i] = float(curve[seg][1])
+                        break
+            self.demand_profile = profile
+
+        # --- Deterministic special-congestion events (accident / event) ---
+        # congestion_events: list of
+        #   {step, duration, link: orig_link_idx, capacity_factor}   (accident:
+        #    link capacity drops) or
+        #   {step, duration, od: od_index, demand_factor}            (special
+        #    event: one OD's demand spikes). Deterministic (config-driven).
+        self._event_link_factors: dict = {}
+        self._event_od_factors: dict = {}
+        self._congestion_events = traffic_config.get('congestion_events', [])
+        # This step's per-OD charge ratio and mean charge energy (MWh/vehicle).
+        self._od_charge_ratio: dict = {}
+        self._od_avg_energy_kwh: dict = {}
+        self.current_avg_energy_mwh: float = float(
+            self.config.get('environment', {}).get('coupling_constant', 0.05)
         )
     
     def _enumerate_paths(self) -> None:
@@ -184,60 +279,66 @@ class TrafficNetwork:
         
         print(f"Path enumeration complete: {total_gv_paths} GV paths, {total_ev_paths} EV paths")
     
-    def _find_paths(self, origin: int, destination: int, 
+    def _find_paths(self, origin: int, destination: int,
                     include_charging: bool) -> List[PathInfo]:
         """
         Find k-shortest paths between origin and destination.
-        
+
         Uses the extended graph with node splitting. For FCS nodes,
         paths can go through either bypass or charging links.
-        
+
         For EV paths (include_charging=True), we generate both:
         - Paths with charging (using charging links at first FCS encountered)
         - Paths without charging (using bypass links everywhere)
-        
+
+        Uses Yen's k-shortest-path algorithm (polynomial) instead of
+        nx.shortest_simple_paths, which enumerates ALL simple paths by length
+        and is exponential on larger networks (62 nodes / 192 edges hangs).
+
         Args:
             origin: Original origin node (will be mapped to extended graph)
             destination: Original destination node
             include_charging: Whether to use charging links (True for EV, False for GV)
-            
+
         Returns:
             List of PathInfo objects
         """
         paths = []
-        
+
         # Map to extended graph nodes
         # Origin: start from 'out' port, Destination: arrive at 'in' port
         origin_mapped = self.data_loader.get_mapped_node(origin, 'out')
         dest_mapped = self.data_loader.get_mapped_node(destination, 'in')
-        
+
         try:
             if include_charging:
                 # For EV: Find paths with charging
                 simple_graph_charging = self._create_path_finding_graph(include_charging=True)
-                all_node_paths_charging = list(nx.shortest_simple_paths(
-                    simple_graph_charging, origin_mapped, dest_mapped, weight='free_flow_time'
-                ))[:self.k_paths * 2]
-                
+                all_node_paths_charging = self._yen_k_shortest(
+                    simple_graph_charging, origin_mapped, dest_mapped,
+                    'free_flow_time', self.k_paths * 2,
+                )
+
                 for node_path in all_node_paths_charging:
                     if len(paths) >= self.k_paths:
                         break
-                    
+
                     # Convert with charging enabled (will charge at first FCS)
                     path_info = self._convert_node_path_to_link_path(node_path, include_charging=True)
                     if path_info is not None and path_info.has_charging:
                         paths.append(path_info)
-                
+
                 # Also add some non-charging paths for EV (bypass all FCS)
                 simple_graph_bypass = self._create_path_finding_graph(include_charging=False)
-                all_node_paths_bypass = list(nx.shortest_simple_paths(
-                    simple_graph_bypass, origin_mapped, dest_mapped, weight='free_flow_time'
-                ))[:self.k_paths]
-                
+                all_node_paths_bypass = self._yen_k_shortest(
+                    simple_graph_bypass, origin_mapped, dest_mapped,
+                    'free_flow_time', self.k_paths,
+                )
+
                 for node_path in all_node_paths_bypass:
                     if len(paths) >= self.k_paths * 2:  # Allow more paths for EV
                         break
-                    
+
                     # Convert without charging (all bypass)
                     path_info = self._convert_node_path_to_link_path(node_path, include_charging=False)
                     if path_info is not None:
@@ -245,24 +346,69 @@ class TrafficNetwork:
             else:
                 # For GV: Only bypass paths
                 simple_graph = self._create_path_finding_graph(include_charging=False)
-                all_node_paths = list(nx.shortest_simple_paths(
-                    simple_graph, origin_mapped, dest_mapped, weight='free_flow_time'
-                ))[:self.k_paths * 3]
-                
+                all_node_paths = self._yen_k_shortest(
+                    simple_graph, origin_mapped, dest_mapped,
+                    'free_flow_time', self.k_paths * 3,
+                )
+
                 for node_path in all_node_paths:
                     if len(paths) >= self.k_paths:
                         break
-                    
+
                     path_info = self._convert_node_path_to_link_path(node_path, include_charging=False)
                     if path_info is not None:
                         paths.append(path_info)
-        
+
         except nx.NetworkXNoPath:
             pass
         except nx.NodeNotFound as e:
             pass  # Silent - some OD pairs may not have valid paths
-        
+
         return paths
+
+    @staticmethod
+    def _yen_k_shortest(graph: nx.DiGraph, source, target, weight: str,
+                        K: int) -> List[list]:
+        """Yen's k-shortest simple paths (polynomial, K <= ~20 safe).
+
+        Classic implementation: repeatedly find the shortest spur path that
+        deviates from an already-found path, keeping the K shortest distinct
+        simple paths. Returns node paths (list of lists); empty if no path.
+        """
+        try:
+            first = nx.shortest_path(graph, source, target, weight=weight)
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            return []
+        A = [first]
+        B = []
+        for _ in range(1, K):
+            prev = A[-1]
+            for i in range(len(prev) - 1):
+                spur = prev[i]
+                root = prev[:i + 1]
+                # Subgraph excluding: the spur edge (prev[i]->prev[i+1]) and
+                # all root nodes before the spur (no path may reuse the root
+                # prefix). Then shortest spur->target path.
+                sub = graph.copy()
+                if sub.has_edge(prev[i], prev[i + 1]):
+                    sub.remove_edge(prev[i], prev[i + 1])
+                for n in root[:-1]:
+                    sub.remove_node(n)
+                try:
+                    spur_path = nx.shortest_path(sub, spur, target,
+                                                 weight=weight)
+                except (nx.NetworkXNoPath, nx.NodeNotFound):
+                    continue
+                total = root[:-1] + spur_path
+                if total not in A and total not in B:
+                    B.append(total)
+            if not B:
+                break
+            B.sort(key=lambda p: sum(
+                graph[u][v].get(weight, 0.0) for u, v in zip(p, p[1:])
+            ))
+            A.append(B.pop(0))
+        return A
     
     def _create_path_finding_graph(self, include_charging: bool) -> nx.DiGraph:
         """
@@ -433,6 +579,14 @@ class TrafficNetwork:
         )
         self.current_required_charging_demand = 0.0
         self.current_pdn_refused_rate = np.zeros(num_stations, dtype=np.float64)
+        # PDN voltage derating: per-station charging-power factor in [0,1]
+        # set from node voltage (0.95->1.0, 0.90->0.0). Derated power means
+        # longer charge times -> longer plug occupancy -> queueing. This is the
+        # physical PDN->TN coupling: voltage -> power -> duration -> occupancy.
+        self.station_power_factors = np.ones(num_stations, dtype=np.float64)
+        # Start-of-step queue snapshot; the serve pass may be re-run after the
+        # PDN derating factors are updated (see _serve_queues).
+        self.station_queue_before = np.zeros(num_stations, dtype=np.float64)
 
         return self.get_observation()
     
@@ -452,9 +606,20 @@ class TrafficNetwork:
         """
         self.current_tolls = tolls
         self.current_charging_prices = charging_prices
-        
-        # Update link costs based on tolls
+
+        # Update deterministic congestion events for this step (accident /
+        # special event -> effective link capacity or OD demand factors).
+        self._update_events(time_step)
+
+        # Link costs (tolls, charging prices) first: the individual EV charge
+        # samples use toll-aware trip lengths (a toll makes EVs detour, the
+        # longer trip consumes more energy -> more must charge).
         self._update_link_costs()
+
+        # Sample this step's individual EV charging decisions (SOC-based) —
+        # MUST be before assignment so the charge ratio and mean energy are
+        # available and consistent within the step.
+        self._sample_ev_individuals(time_step, charging_prices)
         
         # Compute flow assignment
         self._compute_flow_assignment(time_step)
@@ -465,9 +630,13 @@ class TrafficNetwork:
         # Advance finite-capacity FCS queues (price action: m_s == 1, so the
         # service cap is the fixed installed plug capacity). This determines
         # actually-served EVs vs queued/unserved, which feeds the PDN load and
-        # the unserved/queue reward terms.
+        # the unserved/queue reward terms. Split into arrival accumulation (once
+        # per step) and the serve pass (re-runnable after the PDN updates the
+        # voltage-derating factors).
         if self.dynamic_station_queues:
-            self._update_station_queues()
+            self._accumulate_arrivals()
+            self.station_queue_before = self.station_queue_vehicles.copy()
+            self._serve_queues()
 
         # Get observation
         obs = self.get_observation()
@@ -501,14 +670,39 @@ class TrafficNetwork:
 
         return obs, info
     
-    def _update_station_queues(self) -> None:
-        """Advance finite-capacity FCS queues by one decision interval.
+    def _update_events(self, time_step: int) -> None:
+        """Activate deterministic congestion events for the current step.
 
-        Charging-link flow is an arrival rate (vehicle/hour). Each station with
-        ``plugs`` (scaled) and service time ``s`` has service rate ``plugs/s``.
-        Under price action there is no PDN capacity multiplier, so the cap is
-        the fixed installed plug capacity. Power demand is based on the
-        actually-served rate, not all arriving or deferred EVs.
+        Accident: effective link capacity x=capacity_factor on the given
+        original link (BPR time and congestion metrics see the reduced
+        capacity). Special event: OD demand x=demand_factor (assignment).
+        """
+        self._event_link_factors = {}
+        self._event_od_factors = {}
+        for ev in self._congestion_events:
+            step = int(ev.get('step', 0))
+            duration = int(ev.get('duration', 1))
+            if step <= time_step < step + duration:
+                if 'link' in ev:
+                    self._event_link_factors[int(ev['link'])] = float(
+                        ev.get('capacity_factor', 0.5)
+                    )
+                if 'od' in ev:
+                    self._event_od_factors[int(ev['od'])] = float(
+                        ev.get('demand_factor', 2.0)
+                    )
+
+    def _effective_link_capacity(self, link_id: int) -> float:
+        """Link capacity including any active accident event."""
+        orig = self.links[link_id].original_link_id
+        if orig is not None and orig in self._event_link_factors:
+            return self.links[link_id].capacity * self._event_link_factors[orig]
+        return self.links[link_id].capacity
+
+    def _accumulate_arrivals(self) -> None:
+        """Sum charging-link flows into per-station arrival rates (veh/h).
+
+        Called once per step, before the serve pass.
         """
         arrivals = np.zeros_like(self.station_queue_vehicles)
         for charging_link_id in self.charging_link_ids:
@@ -517,23 +711,54 @@ class TrafficNetwork:
                 arrivals[int(link.fcs_id)] += float(
                     self.current_flows.link_flows[charging_link_id]
                 )
+        self.station_arrival_rate = arrivals
 
+    def _station_service_time(self, station_id: int) -> float:
+        """Effective service time (h) per EV at a station.
+
+        time = mean charge energy / charging power. Charging power is the
+        FIXED rated plug power (nominal energy per nominal service time, i.e.
+        0.05 MWh / 20 min = 150 kW) times the PDN voltage-derating factor:
+        if voltage forces 50% power, each EV occupies a plug twice as long;
+        and a heavier mean charge (SOC-dependent individuals) charges longer.
+        """
+        avg_e = getattr(self, 'current_avg_energy_mwh', None)
+        base = float(self.data_loader.fcs_data.service_time[station_id])
+        if avg_e is None or avg_e <= 0:
+            avg_e = float(
+                self.config.get('environment', {}).get('coupling_constant', 0.05)
+            )
+        e_bar_nominal = float(
+            self.config.get('environment', {}).get('coupling_constant', 0.05)
+        )
+        rated_power_mw = e_bar_nominal / max(base, 1e-9)  # fixed 150 kW
+        pf = float(self.station_power_factors[station_id])
+        return avg_e / max(rated_power_mw * pf, 1e-6)
+
+    def _serve_queues(self) -> None:
+        """Serve the station queues with the CURRENT voltage-derating factors.
+
+        Re-runnable: uses ``station_queue_before`` (the start-of-step backlog)
+        and ``station_arrival_rate``, both frozen for the step, so calling it
+        again after the PDN updates the derating factors re-computes the same
+        step's service with physically consistent power levels.
+        """
+        arrivals = self.station_arrival_rate
         dt = self.time_resolution
         served = np.zeros_like(arrivals)
         waiting = np.zeros_like(arrivals)
         for station_id in range(arrivals.size):
-            service_time = float(
-                self.data_loader.fcs_data.service_time[station_id]
-            )
+            service_time = self._station_service_time(station_id)
             plugs = max(
                 float(self.data_loader.fcs_data.capacity[station_id])
                 * self.station_capacity_scale,
                 1.0,
             )
-            # Fixed installed capacity (price action: m_s == 1).
+            # Installed plug capacity (price action: m_s == 1), degraded by
+            # the longer effective service time under derated power.
             service_rate = plugs / max(service_time, 1.0e-9)
             self.station_service_capacity_rate[station_id] = service_rate
-            queue_before = float(self.station_queue_vehicles[station_id])
+            queue_before = float(self.station_queue_before[station_id])
             available = queue_before + arrivals[station_id] * dt
             served_count = min(available, service_rate * dt)
             self.station_queue_vehicles[station_id] = max(
@@ -548,30 +773,26 @@ class TrafficNetwork:
                 )
             )
 
-        self.station_arrival_rate = arrivals
         self.station_served_rate = served
         self.station_waiting_hours = waiting
 
-    def apply_pdn_service_caps(self, caps_veh_h: np.ndarray) -> None:
-        """Impose per-station service caps derived from PDN voltage headroom.
+    def apply_pdn_power_factors(self, factors: np.ndarray) -> None:
+        """Set per-station charging-power factors from PDN voltage headroom.
 
-        When the grid cannot support a station's charging load (node voltage
-        below limit), the PDN restricts how many EVs that station may serve.
-        The refused EVs return to the station queue (carry to the next step or
-        become unserved). This is the PDN->TN half of the bidirectional EV-
-        charging coupling. Only active with dynamic_station_queues.
+        Voltage below the limit does NOT refuse service (as the old cap did);
+        physically it derates the station's charging power, so each EV takes
+        longer (see _station_service_time), plugs are occupied longer and a
+        queue builds. The serve pass is re-run with the new factors so this
+        step's served rate and queue reflect the actual power level. This is
+        the PDN->TN half of the bidirectional EV-charging coupling.
         """
         if not self.dynamic_station_queues:
             return
-        caps = np.asarray(caps_veh_h, dtype=np.float64)
-        refused = np.maximum(self.station_served_rate - caps, 0.0)
-        self.station_served_rate = np.minimum(self.station_served_rate, caps)
-        # Refused EVs go back into the queue (stateful debt -> future serving
-        # or terminal unserved).
-        self.station_queue_vehicles = (
-            self.station_queue_vehicles + refused * self.time_resolution
-        )
-        self.current_pdn_refused_rate = refused
+        factors = np.asarray(factors, dtype=np.float64)
+        self.station_power_factors = factors
+        # Re-run the serve pass: same arrivals, same start-of-step backlog,
+        # but with physically derated service rates.
+        self._serve_queues()
 
     def _update_link_costs(self) -> None:
         """Update link monetary costs based on current tolls"""
@@ -581,13 +802,15 @@ class TrafficNetwork:
         for i, toll_link_id in enumerate(self.toll_link_ids):
             self.current_flows.link_costs[toll_link_id] = self.current_tolls[i]
         
-        # Set charging costs (based on charging price and fixed energy consumption)
-        e_bar = self.config.get('environment', {}).get('coupling_constant', 0.05)  # MWh
+        # Set charging costs (based on charging price and THIS STEP's mean
+        # charge energy per EV — individual SOC-dependent, not fixed e_bar)
+        avg_e = getattr(self, 'current_avg_energy_mwh',
+                        self.config.get('environment', {}).get('coupling_constant', 0.05))
         for i, charging_link_id in enumerate(self.charging_link_ids):
             link = self.links[charging_link_id]
             if link.fcs_id is not None:
                 price = self.current_charging_prices[link.fcs_id]
-                self.current_flows.link_costs[charging_link_id] = price * e_bar
+                self.current_flows.link_costs[charging_link_id] = price * avg_e
     
     def _compute_flow_assignment(self, time_step: int) -> None:
         """Stochastic user equilibrium via Method of Successive Averages.
@@ -632,10 +855,11 @@ class TrafficNetwork:
         self.current_required_charging_demand = 0.0
 
         # Process each OD pair
+        tod = self.demand_profile[time_step % 96]  # time-of-day baseline
         for i in range(od_data.num_pairs):
             origin = od_data.origin[i]
             destination = od_data.destination[i]
-            demand = od_data.demand[i]
+            demand = od_data.demand[i] * tod * self._event_od_factors.get(i, 1.0)
             is_ev = od_data.is_ev[i]
             if is_ev:
                 demand = demand * self.ev_demand_scale
@@ -671,35 +895,123 @@ class TrafficNetwork:
                 # GV: use all available paths, and track GV flow separately
                 self._assign_flow_to_paths(paths, demand, is_gv=True)
     
-    def _compute_charging_need_ratio(self, origin: int, destination: int, 
+    def _sample_ev_individuals(self, time_step: int,
+                               charging_prices: np.ndarray = None) -> None:
+        """Deterministically sample this step's individual EV charge decisions.
+
+        Per EV OD pair, draws ``ev_sample_size`` virtual vehicles (fixed seed
+        -> reproducible): initial SOC ~ U[soc_min, soc_max], trip consumption
+        from the free-flow trip length, remaining SOC on arrival. An EV must
+        charge iff remaining SOC < safety floor; charge amount =
+        (target_soc - remaining) * battery, reduced by a price response:
+        expensive charging -> the driver charges less (charges only what is
+        needed, defers the rest) — the demand-side response that gives the
+        price instrument real leverage over charge energy. Aggregates into:
+          - self._od_charge_ratio[(o,d)] : share of EVs that must charge
+            (this replaces the old trip-length omega heuristic — the "should
+            I charge?" decision is now an explicit SOC logic per vehicle)
+          - self._od_avg_energy_kwh[(o,d)]: mean charge energy of those EVs
+          - self.current_avg_energy_mwh : global mean charge energy, used for
+            charging costs, service times and grid load (replaces fixed e_bar)
+        """
+        od = self.data_loader.od_pair_data
+        if od is None:
+            return
+        # NOTE: the price response on charge energy is applied PER STATION
+        # (see get_station_price_factors) — an EV that chose station s charges
+        # less when s is expensive. A global mean-price factor here would
+        # cancel out under differential pricing (mean stays at base).
+        ratio: dict = {}
+        avg_e: dict = {}
+        for i in range(od.num_pairs):
+            if od.is_ev[i] != 1:
+                continue
+            o, d = int(od.origin[i]), int(od.destination[i])
+            rng = np.random.default_rng(
+                self._sample_base_seed + time_step * 131 + i * 17
+            )
+            paths = self.od_paths.get((o, d, 'EV'), [])
+            # Toll-aware trip length: a toll raises the cost of toll-road paths,
+            # EVs detour, and the LONGER detour trip consumes more energy —
+            # more EVs must charge and each charges more. This is the aggregate
+            # TN->PDN coupling channel (toll -> charge demand -> grid load ->
+            # voltage), independent of station-shift effects. Expected free-flow
+            # trip time under the softmin choice probabilities.
+            if len(paths) > 1:
+                costs = np.array([
+                    sum(float(self.current_flows.link_costs[l]) for l in p.link_ids)
+                    for p in paths
+                ])
+                times = np.array([p.free_flow_time for p in paths])
+                logits = -self.lambda_cost * costs - self.lambda_time * times
+                logits = logits - np.max(logits)
+                probs = np.exp(logits) / np.sum(np.exp(logits))
+                trip_min = float(np.sum(probs * times)) * 60.0
+            else:
+                trip_min = min(
+                    (p.free_flow_time for p in paths), default=0.0
+                ) * 60.0
+            # Per-type sampling: SOC / battery / consumption differ by type.
+            soc0_parts, batt_parts, cons_parts, need_parts, chg_parts = \
+                [], [], [], [], []
+            for ti, t in enumerate(self.ev_types):
+                nt = max(1, int(round(t['share'] * self.ev_sample_size)))
+                if ti == len(self.ev_types) - 1:
+                    nt = self.ev_sample_size - sum(
+                        max(1, int(round(x['share'] * self.ev_sample_size)))
+                        for x in self.ev_types[:-1]
+                    )
+                battery = float(t.get('battery_kwh', self.ev_battery_kwh))
+                energy = float(t.get('energy_per_km', self.ev_energy_per_km))
+                soc0 = rng.uniform(
+                    float(t['soc_min']), float(t['soc_max']), size=nt
+                )
+                trip_km = trip_min / 60.0 * self.ev_free_flow_speed_kmh
+                consume = trip_km * energy
+                remaining = soc0 - consume / battery
+                need = remaining < self.ev_min_remaining_soc
+                charge = np.clip(
+                    (self.ev_target_soc - remaining) * battery, 0.0,
+                    battery * 0.9,
+                )
+                soc0_parts.append(soc0); batt_parts.extend([battery]*nt)
+                cons_parts.extend([consume]*nt)
+                need_parts.append(need); chg_parts.append(charge)
+            need = np.concatenate(need_parts)
+            charge_kwh = np.concatenate(chg_parts)
+            ratio[(o, d)] = float(np.mean(need))
+            avg_e[(o, d)] = (
+                float(np.mean(charge_kwh[need])) if np.any(need) else 0.0
+            )
+        self._od_charge_ratio = ratio
+        self._od_avg_energy_kwh = avg_e
+        nonzero = [v for v in avg_e.values() if v > 0]
+        self.current_avg_energy_mwh = (
+            float(np.mean(nonzero)) / 1000.0 if nonzero
+            else self.current_avg_energy_mwh
+        )
+
+    def _compute_charging_need_ratio(self, origin: int, destination: int,
                                      time_step: int) -> float:
         """
-        Compute the ratio of EVs that need charging.
-        
-        This is a simplified model - in reality would depend on SOC distribution.
-        
-        Args:
-            origin: Origin node
-            destination: Destination node
-            time_step: Current time step
-            
-        Returns:
-            omega: Ratio of EVs needing charging [0, 1]
+        Ratio of EVs that need charging for this OD this step.
+
+        Now returns the per-OD charge ratio from the individual SOC sampling
+        (_sample_ev_individuals) — the "should I charge?" decision is an
+        explicit state-of-charge logic per virtual vehicle, not a heuristic.
+        Falls back to a trip-length heuristic if no sample is cached.
         """
-        # Trip-length-based charging need: the longer the trip, the larger the
-        # share of EVs whose state-of-charge requires a fast-charging stop.
-        # Uses the OD's shortest free-flow path time as the distance proxy.
+        cached = getattr(self, '_od_charge_ratio', None)
+        if cached and (origin, destination) in cached:
+            return cached[(origin, destination)]
+
+        # Fallback (no samples yet): trip-length heuristic.
         paths = self.od_paths.get((origin, destination, 'EV'), [])
         trip_min = (
             min((p.free_flow_time for p in paths), default=0.0) * 60.0
         )
-        omega = 0.15 + 0.004 * trip_min  # base 15% + scales with trip length
-        omega = min(max(omega, 0.10), 0.70)
-        # Mild commute-peak uplift (more charging demand in rush hours).
-        hour = (time_step // 4) % 24
-        if hour in (7, 8, 17, 18):
-            omega *= 1.2
-        return min(omega, 0.95)
+        omega = 0.25 + 0.006 * trip_min
+        return min(max(omega, 0.20), 0.85)
     
     def _assign_flow_to_paths(self, paths: List[PathInfo], demand: float,
                               is_gv: bool = False) -> None:
@@ -723,6 +1035,10 @@ class TrafficNetwork:
         
         # Compute path costs and times
         path_costs = np.array([self._compute_path_cost(p) for p in paths])
+        # EVs: amplify monetary cost (tolls + charging price) so TN/PDN price
+        # signals materially change station choice (see self.ev_cost_weight).
+        if not is_gv and self.ev_cost_weight != 1.0:
+            path_costs = path_costs * self.ev_cost_weight
         path_times = np.array([self._compute_path_time(p) for p in paths])
         
         # Cost-oriented probability (softmin)
@@ -786,16 +1102,35 @@ class TrafficNetwork:
             if link.link_type == 'regular':
                 # BPR function: t = t0 * (1 + alpha * (x/c)^beta)
                 self.current_flows.link_times[link_id] = self._bpr_time(
-                    link.free_flow_time, flow, link.capacity
+                    link.free_flow_time, flow,
+                    self._effective_link_capacity(link_id)
                 )
             
             elif link.link_type == 'charging':
-                # M/G/K queuing model for service time
+                # M/G/K queuing model for service time. The effective service
+                # time reflects PDN voltage derating (lower power -> longer
+                # charge -> longer occupancy), so route choice sees it too.
                 service_time = link.free_flow_time
+                if link.fcs_id is not None and self.dynamic_station_queues:
+                    service_time = self._station_service_time(int(link.fcs_id))
                 num_servers = int(link.capacity) if link.capacity > 0 else 1
-                
+
                 # Total time = service time + waiting time
                 waiting_time = self._mgk_waiting_time(flow, service_time, num_servers)
+                # Queue-aware path choice: also include the BACKLOG waiting time
+                # (vehicles already queued from previous steps). Without this,
+                # station choice only sees this step's flow, so EVs keep
+                # flocking to an already-congested station (all time-shortest
+                # path) and the queue explodes. With it, a congested station
+                # becomes slow and EVs distribute across stations.
+                if link.fcs_id is not None and self.dynamic_station_queues:
+                    station_id = int(link.fcs_id)
+                    backlog = float(self.station_queue_vehicles[station_id])
+                    service_rate = float(
+                        self.station_service_capacity_rate[station_id]
+                    )
+                    if service_rate > 1e-9:
+                        waiting_time += backlog / service_rate
                 self.current_flows.link_times[link_id] = service_time + waiting_time
             
             else:
@@ -884,8 +1219,9 @@ class TrafficNetwork:
             link = self.links[link_id]
             flow = self.current_flows.link_flows[link_id]
             
-            if link.capacity > 0:
-                ratio = flow / link.capacity
+            cap_eff = self._effective_link_capacity(link_id)
+            if cap_eff > 0:
+                ratio = flow / cap_eff
                 cl = 1 + 0.15 * (ratio ** 4)
                 total_cl += cl
                 count += 1
@@ -921,6 +1257,26 @@ class TrafficNetwork:
         """Get dimension of action space (number of toll links)"""
         return len(self.toll_link_ids)
     
+    def get_station_price_factors(self) -> np.ndarray:
+        """Per-station charge-energy factor from that station's price.
+
+        Demand-side response: at an expensive station the EV charges only the
+        strictly needed amount (deferring the rest), at a cheap station it
+        charges fully. factor = clip(1 - beta*(p - base)/base, 0.2, 1.0).
+        Used by the coupled env to scale station energy (grid load) and
+        charging revenue; station choice itself already reacts to price via
+        the softmin path cost.
+        """
+        base_price = float(
+            self.config.get('system', {}).get('base_price', 150.0)
+        )
+        beta = getattr(self, 'ev_price_response_beta', 0.0)
+        prices = np.asarray(self.current_charging_prices, dtype=np.float64)
+        if len(prices) == 0:
+            return np.ones(1)
+        factors = 1.0 - beta * (prices - base_price) / base_price
+        return np.clip(factors, 0.2, 1.0)
+
     def get_charging_demand(self) -> np.ndarray:
         """
         Get charging demand at each FCS (for coupling with power grid).
@@ -968,8 +1324,9 @@ class TrafficNetwork:
             flow = self.current_flows.link_flows[link_id]
             ta0 = link.free_flow_time  # Already in hours
             
-            if link.capacity > 0:
-                ratio = flow / link.capacity
+            cap_eff = self._effective_link_capacity(link_id)
+            if cap_eff > 0:
+                ratio = flow / cap_eff
                 # Only compute the EXTRA delay due to congestion (remove baseline 1.0)
                 congestion_delay_factor = 0.15 * (ratio ** 4)
             else:
@@ -1029,8 +1386,9 @@ class TrafficNetwork:
             v0 = free_flow_speeds.get(road_type, 50.0)
             
             # Congestion level: CL uses TOTAL flow (all vehicles cause congestion)
-            if link.capacity > 0:
-                cl = 1.0 + 0.15 * (total_flow / link.capacity) ** 4
+            cap_eff = self._effective_link_capacity(link_id)
+            if cap_eff > 0:
+                cl = 1.0 + 0.15 * (total_flow / cap_eff) ** 4
             else:
                 cl = 1.0
             

@@ -20,29 +20,93 @@ traffic:
   bpr_alpha: 0.15
   bpr_beta: 4
   bpr_time_cap_mult: 10.0   # BPR 时间封顶（最大 10× 自由流），防止极端需求下 (flow/cap)^4 爆炸
+  # 城市 CBD 拥堵收费（congestion charge，非必经）：只对 CBD 周边主干道
+  # （2-5、4-5、5-6 双向，节点 5 = CBD）收费，EV 完全可绕行。
+  # toll 高 → EV 绕行主干道 → 去郊区/城区站（挂弱节点）充电 → 电网电压恶化，
+  # 制造 toll 的负外部性（TN 独立优化会过度收费，联合协调才权衡）。
+  # 实测耦合强度：4 条路 Δvviol +30%，6 条 +44%（8 条全封锁只到 +44%，封锁无增益）。
+  toll_links_override: [4, 6, 7, 24, 26, 27]
+  # 时间基调（demand_curve）：全天 OD 需求乘子——夜间 35%、早高峰
+  # 7-10 点 180%、白天 100%、晚高峰 17-20 点 170%、晚间 60%。
+  demand_curve: [[0, 0.35], [7, 1.8], [10, 1.0], [17, 1.7], [20, 0.6], [24, 0.35]]
+  # 特殊拥堵事件（确定性）：早高峰链路事故（原始链路 5 = 3->4 减容 50%，
+  # 第 30-36 步 = 7:30-9:00）+ 晚高峰区域活动（OD 3 需求 +80%，第 70-74 步）。
+  congestion_events:
+    - {step: 30, duration: 6, link: 5, capacity_factor: 0.5}
+    - {step: 70, duration: 4, od: 3, demand_factor: 1.8}
   k_paths: 5
-  capacity_scale: 1.0
-  ev_demand_scale: 1.5       # EV 充电负荷；与 MSA+EV无功+行程omega+PDN服务上限联合标定（电压可行、cap 峰值触发）
-  msa_iterations: 6          # 交通流随机用户均衡（MSA 不动点）迭代次数
+  capacity_scale: 1.2
+  ev_demand_scale: 2.8       # EV 充电负荷；服务区场景：总负荷 ~85% 设计容量，电压深越限但留优化空间，
+                             # 差异化定价协调价值 gap ~1400（随负荷增长）
+  # EV 对货币成本（toll+电价）的敏感度 = GV 相同（1.0）。耦合靠结构
+  # （服务区充电站位于收费路径上 + 刚需充电 + 电压功率降级），不靠参数放大。
+  ev_cost_weight: 1.0
   # 动态有限容量 FCS 队列（EV 作为 TN->PDN 载体；PDN 服务上限耦合在 coupled_env）
   dynamic_station_queues: true
-  station_capacity_scale: 1.0
+  station_capacity_scale: 0.25  # 15 桩 -> ~4 桩/站（服务区规模）；高峰利用率 ~70%+，排队真实出现
+  # 个体 EV 充电决策（SOC 逻辑）：每步确定性生成虚拟车辆样本。
+  # 场景假设：城市 EV 快充用户（无家充条件，出发 SOC 低，U[0.1,0.5]），
+  # 行程能耗 = 距离×0.2 kWh/km（短途 15-40 分钟 -> 5-13% SOC），
+  # 到达剩余 SOC < 0.2 必须充电，充至目标 0.9 -> 充电量 20-35 kWh。
+  # 充电比例（替换行程长度 omega）与平均充电量（替换固定 e_bar）由样本判定。
+  ev_battery_kwh: 50.0
+  ev_soc_init_min: 0.1
+  ev_soc_init_max: 0.5
+  ev_energy_per_km: 0.2
+  ev_free_flow_speed_kmh: 50.0
+  ev_min_remaining_soc: 0.2
+  ev_target_soc: 0.9
+  ev_sample_size: 20
+  # 个体 EV 车辆类型（6 类，充电行为异质）：
+  # 通勤（中低 SOC 出发）、商务（低 SOC、长途少）、购物/休闲（中 SOC、可推迟）、
+  # 长途/城际（出发充满、电池大）、网约车（几乎耗尽、高周转）、物流（低 SOC、重载高能耗）。
+  # 类型决定 SOC 分布/电池/能耗 -> 充电比例与充电量分布异质。
+  ev_types:
+    - {name: commute,      share: 0.25, soc_min: 0.30, soc_max: 0.60}
+    - {name: business,     share: 0.15, soc_min: 0.20, soc_max: 0.50}
+    - {name: shopping,     share: 0.15, soc_min: 0.35, soc_max: 0.70}
+    - {name: long_trip,    share: 0.15, soc_min: 0.50, soc_max: 0.90, battery_kwh: 70.0}
+    - {name: ride_hailing, share: 0.15, soc_min: 0.05, soc_max: 0.35}
+    - {name: logistics,    share: 0.15, soc_min: 0.10, soc_max: 0.45, energy_per_km: 0.30}
+  # 需求侧响应：充电量随价格收缩（贵时只充刚需、推迟余量）。
+  # beta=2：价格 +6.7% → 充电能量 -13%。给价格工具真实杠杆
+  # （否则垄断 PDN 对刚需需求只会处处抬价，协调空间消失）。
+  ev_price_response_beta: 2.0
+  msa_iterations: 6          # 交通流随机用户均衡（MSA 不动点）迭代次数
   queue_observations: false
   queue_observation_scale: 20.0
 
 power_grid:
   pv_nodes: [9, 12]
+  # FCS 接入节点覆盖（8 站，顺序对应 TN 节点 4,5,9,8,7,12,6,1）：
+  # CBD 内充电站（TN 节点 5、6，收费区）挂在强节点（19、6，r 小——城市中心
+  # 配电网强），郊区/城区站（TN 节点 4,9,8,7,12,1，非收费区）挂在弱节点
+  # （15,12,29,22,24,8——郊区配电网末端弱）。效果：toll 高 → EV 绕行 CBD
+  # → 去郊区弱站充电 → 电网电压恶化。这制造 toll 的负外部性
+  # （TN 只优化交通会过度收费，联合协调才会权衡）——"独立 RL 劣化"的物理基础。
+  fcs_pdn_nodes_override: [15, 19, 12, 29, 22, 24, 6, 8]
   power_flow_model: distflow
   load_data_unit: MW
   load_scale: 0.18          # 居民负荷降到居民单独可行（V≥0.95），EV 作为 swing 把电压压到 0.94
   dg_fraction: 0.2          # DG 最多供 20% 需求，其余由主网（slack）供电，使 EV 负荷经馈线产生压降（EV-Vviol 正相关）
-  # 电压/支路约束（物理硬限，越限计入 reward 与 info）
-  voltage_penalty_coef: 1000.0
 
 reward:
   formulation: legacy         # 社会福利 = 收入 - 成本 - 外部性
   e_bar: 0.05                 # MWh/vehicle（与 environment.coupling_constant 一致）
   mu: 15.0                    # 拥堵权重 $/h
+  # 电压越限惩罚系数（读自 reward 段！）：越限越接近硬约束（监管处罚重），
+  # 差异化定价保护电压的协调价值显现。1000 -> 3000 使 gap 3.5%（coef 更高
+  # 时独立 PDN 也自行保护电压，gap 反而消失）。
+  voltage_penalty_coef: 3000.0
+  # PDN 服务上限的地板电压：电压 ≤ 该值时充电服务被完全限制（cap 全拒）。
+  # 从 0.90 提到 0.92 使正常运营（minV≈0.944）就落在 cap 的部分触发区间
+  # （0.92-0.95 线性），激活"电压→排队"耦合通道，而不改变负荷物理。
+  pdn_cap_floor: 0.92
+  # 拥堵成本安全网（小时）：无政策基准下 total_congestion ~12 h；
+  # 极端需求下 (flow/cap)^4 可到数千小时，cap 后每步拥堵成本有界
+  # （上限 ≈ 15×50×0.25 = 187.5 $/step）。BPR 时间封顶只影响路径选择，
+  # 不影响此项，故此处仍需 cap。50 在正常运营（≤12 h）下不触发。
+  congestion_cap: 50.0
   carbon_price: 5.0           # $/ton
   emission_quad: 0.001689
   emission_linear: 0.897
