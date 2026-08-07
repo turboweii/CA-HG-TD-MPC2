@@ -1,17 +1,11 @@
-# config_scalability.yaml - IEEE-141 扩展网络配置（大系统场景）
-# 数据：data/scalability_data/（141 节点、16 FCS、48 OD、7 DG、6 可再生源）
-# 与 config_physical.yaml 同物理机制；此处标定 141 网络的负荷/挂点/收费结构。
-
 system:
   base_mva: 10.0
   base_kv: 12.66
   base_price: 150.0
-
 environment:
-  episode_length: 96          # 96 步 × 15 min = 24 h
-  time_resolution: 0.25       # 每步 0.25 h (15 min)
-  coupling_constant: 0.05     # MWh/vehicle（名义值；实际用每步 SOC 个体均值）
-
+  episode_length: 96
+  time_resolution: 0.25
+  coupling_constant: 0.05
 traffic:
   lambda_cost: 0.5
   lambda_time: 0.5
@@ -21,29 +15,43 @@ traffic:
   bpr_alpha: 0.15
   bpr_beta: 4
   bpr_time_cap_mult: 10.0
-  # 时间基调（与主场景一致）：夜间 35%、早高峰 180%、白天 100%、晚高峰 170%、晚间 60%
-  # 协调 gap 机制（32 站）：toll 高 -> EV 绕行 -> 行程变长 -> 充电需求上升 ->
-  # 排队/电压成本。联合（共享 reward）看到全部 -> toll=0；独立 TN（r_tn 含
-  # toll 收入、无电网成本）拉满 -> GAP 10.5%（信息不对称）。
-  demand_curve: [[0, 0.35], [7, 1.8], [10, 1.0], [17, 1.7], [20, 0.6], [24, 0.35]]
-  # 特殊拥堵事件：早高峰链路事故（orig 21 = 14->15 减容 50%）+ 晚高峰 OD 活动
+  demand_curve:
+  - - 0
+    - 0.35
+  - - 7
+    - 1.8
+  - - 10
+    - 1.0
+  - - 17
+    - 1.7
+  - - 20
+    - 0.6
+  - - 24
+    - 0.35
   congestion_events:
-    - {step: 30, duration: 6, link: 21, capacity_factor: 0.5}
-    - {step: 70, duration: 4, od: 5, demand_factor: 1.8}
-  # EV 走廊收费（数据驱动选路）：EV 充电路径集中在 38-39-40-41 走廊
-  # （orig 57,58,137,138 = 38-39/39-40 双向；74,154 = 40-41 双向；121,41 = 38-25 双向）。
-  # toll 高 → EV 绕行走廊 → 绕行路径上的郊区站（挂弱节点）承接 → 电压恶化
-  # （负外部性，与主场景同机制；hub 14 收费区与 EV 主流路径错位已弃用）。
-  toll_links_override: [57, 58, 74, 137, 138, 154, 121, 41]
+  - step: 30
+    duration: 6
+    link: 21
+    capacity_factor: 0.5
+  - step: 70
+    duration: 4
+    od: 5
+    demand_factor: 1.8
+  toll_links_override:
+  - 57
+  - 58
+  - 74
+  - 137
+  - 138
+  - 154
+  - 121
+  - 41
   k_paths: 5
   capacity_scale: 1.2
-  ev_demand_scale: 1.8        # EV 充电负荷：充电 ~1805 辆/天（×2.25），服务率 87.8%（瓶颈真实），
-                             # 协调 gap 41.5%（需求大+容量紧 → 服务分配价值大）
-  ev_cost_weight: 1.0         # 耦合靠结构不靠参数放大
+  ev_demand_scale: 1.8
+  ev_cost_weight: 2.0
   dynamic_station_queues: true
-  station_capacity_scale: 0.5   # 32 站：走廊站 3 桩、其他 7.5 桩
-                             # 局部瓶颈（走廊站）保留协调机制，全局排队合理
-  # 个体 EV 充电决策（SOC 逻辑）与 6 类车辆类型（与主场景一致）
+  station_capacity_scale: 0.5
   ev_battery_kwh: 50.0
   ev_soc_init_min: 0.1
   ev_soc_init_max: 0.5
@@ -52,37 +60,93 @@ traffic:
   ev_min_remaining_soc: 0.2
   ev_target_soc: 0.9
   ev_sample_size: 20
-  ev_price_response_beta: 2.0
+  ev_price_response_beta: 0.5
+  ev_price_inelastic_stations:
+  - 7
+  - 15
+  - 16
+  - 17
+  - 18
   ev_types:
-    - {name: commute,      share: 0.25, soc_min: 0.30, soc_max: 0.60}
-    - {name: business,     share: 0.15, soc_min: 0.20, soc_max: 0.50}
-    - {name: shopping,     share: 0.15, soc_min: 0.35, soc_max: 0.70}
-    - {name: long_trip,    share: 0.15, soc_min: 0.50, soc_max: 0.90, battery_kwh: 70.0}
-    - {name: ride_hailing, share: 0.15, soc_min: 0.05, soc_max: 0.35}
-    - {name: logistics,    share: 0.15, soc_min: 0.10, soc_max: 0.45, energy_per_km: 0.30}
+  - name: commute
+    share: 0.25
+    soc_min: 0.3
+    soc_max: 0.6
+  - name: business
+    share: 0.15
+    soc_min: 0.2
+    soc_max: 0.5
+  - name: shopping
+    share: 0.15
+    soc_min: 0.35
+    soc_max: 0.7
+  - name: long_trip
+    share: 0.15
+    soc_min: 0.5
+    soc_max: 0.9
+    battery_kwh: 70.0
+  - name: ride_hailing
+    share: 0.15
+    soc_min: 0.05
+    soc_max: 0.35
+  - name: logistics
+    share: 0.15
+    soc_min: 0.1
+    soc_max: 0.45
+    energy_per_km: 0.3
   msa_iterations: 6
-  queue_observations: false
+  queue_observations: true
   queue_observation_scale: 20.0
-
 power_grid:
-  pv_nodes: [9, 12, 30, 68, 95, 130]   # 6 个可再生源（WT1-3, PV1-3）
-  # 阻抗放大 ×12（141 原始 r 比 33 小 4 倍，电压对负荷不敏感会杀死协调空间；
-  # 放大等效郊区末端长馈线，弱站电压脆弱性恢复）
+  pv_nodes:
+  - 9
+  - 12
+  - 30
+  - 68
+  - 95
+  - 130
+  station_feature_dim: 5
   branch_scale: 12.0
-  # FCS 接入节点覆盖（16 站，顺序对应 TN 节点 27,15,17,46,20,34,22,30,26,24,36,1,5,8,10,42）：
-  # 数据驱动挂点：toll 高时被赶走的站（s7 TN30 -3.0%、s15 TN42 -5.3%——走廊站）
-  # 挂强节点（33,34,35,1,2，变电站附近）；绕行承接站（s3 TN46 +7.1%、s11 TN1 +1.5%）
-  # 挂弱节点（130,140 等末端）。toll 低 → EV 去强站（电压好）；toll 高 → EV 绕行
-  # 去弱站（电压坏）——toll 负外部性（与主场景同机制）。
-  fcs_pdn_nodes_override: [1, 2, 34, 35, 36, 33, 130, 140, 31, 32, 129, 36, 33, 34, 141, 140,
-                          1, 33, 34, 2, 130, 129, 140, 141, 28, 29, 31, 32, 35, 36, 27, 30]
+  fcs_pdn_nodes_override:
+  - 1
+  - 2
+  - 34
+  - 35
+  - 36
+  - 33
+  - 130
+  - 140
+  - 31
+  - 32
+  - 129
+  - 36
+  - 33
+  - 34
+  - 141
+  - 140
+  - 1
+  - 33
+  - 34
+  - 2
+  - 130
+  - 129
+  - 140
+  - 141
+  - 28
+  - 29
+  - 31
+  - 32
+  - 35
+  - 36
+  - 27
+  - 30
   power_flow_model: distflow
   load_data_unit: MW
-  load_scale: 0.18            # 141 网络居民负荷标定（20 MW 原始 → ~3.6 MW）
+  load_scale: 0.18
   dg_fraction: 0.2
-
+  pcs_power_factor_min: 0.3
 reward:
-  formulation: legacy
+  formulation: transfer_neutral
   e_bar: 0.05
   mu: 15.0
   voltage_penalty_coef: 1000.0
@@ -96,13 +160,11 @@ reward:
   unserved_energy_price: 250.0
   queue_holding_price: 5.0
   terminal_unserved_energy_price: 400.0
-
 action:
-  price_offset_min: -40.0     # 快充价范围放大（110-190 $/MWh）：价格信号相对充电成本足够强
+  price_offset_min: -40.0
   price_offset_max: 40.0
   toll_min: 0.0
   toll_max: 10.0
-
 uncertainty:
   demand_uncertainty: false
   renewable_uncertainty: false

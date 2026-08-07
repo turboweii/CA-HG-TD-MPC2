@@ -141,6 +141,15 @@ class CoupledEnvironment:
         # PDN service-cap floor: node voltage at/under which a station's charging
         # service is fully capped by the grid (bidirectional coupling).
         self.pdn_cap_floor = float(reward_config.get('pdn_cap_floor', 0.90))
+        # Charging-infrastructure physics: fast-charger PCS (power-conversion
+        # system) has a minimum operating power below which it disconnects
+        # rather than charge at ~0 power. Physically ~30% of rated power for
+        # grid-supporting chargers. Without the floor, voltage at/under
+        # v_floor gives power factor 0 -> service_time = E/(P*pf) diverges ->
+        # unbounded travel time under deep-undervoltage stress scenarios
+        # (non-IID robustness eval). Default 0.0 keeps legacy behavior.
+        self.pcs_power_factor_min = float(
+            self.config.get('power_grid', {}).get('pcs_power_factor_min', 0.0))
         
         action_config = self.config.get('action', {})
         self.base_price = self.config.get('system', {}).get('base_price', 150.0)
@@ -286,6 +295,10 @@ class CoupledEnvironment:
         # the power grid with the PDN-capped demand for accurate voltages.
         ev_charging_demand = self._apply_pdn_service_cap(ev_charging_demand)
         self.power_grid.coupling_constant = self._avg_energy_mwh
+        # Expose station queues to the PDN observation (Markov-ize the state).
+        self.power_grid.current_station_queues = (
+            self.traffic_network.station_queue_vehicles.copy()
+        )
         pdn_obs, pdn_info = self.power_grid.step(
             charging_prices=charging_prices,
             ev_charging_demand=ev_charging_demand * self._station_pf,
@@ -346,6 +359,7 @@ class CoupledEnvironment:
             return ev_demand
         v_min = pg.v_min
         v_floor = self.pdn_cap_floor  # voltage at/under which charging power -> 0
+        pf_min = float(self.pcs_power_factor_min)  # PCS minimum operating power
         num_stations = len(pg.fcs_pdn_nodes)
         factors = np.ones(num_stations, dtype=np.float64)
         for s, pdn_node in enumerate(pg.fcs_pdn_nodes):
@@ -354,7 +368,11 @@ class CoupledEnvironment:
             if v < v_min:
                 frac = (v - v_floor) / max(v_min - v_floor, 1e-9)
                 frac = min(max(frac, 0.0), 1.0)
-                factors[s] = frac
+                # derate linearly 1.0 (at v_min) -> pf_min (at/under v_floor):
+                # the station keeps serving at its PCS minimum power instead
+                # of charging at ~0 W (which would make plug occupancy and
+                # travel time unbounded — a modeling cliff, not physics)
+                factors[s] = pf_min + (1.0 - pf_min) * frac
         self.traffic_network.apply_pdn_power_factors(factors)
         return self.traffic_network.get_charging_demand()
 

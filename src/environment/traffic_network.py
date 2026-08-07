@@ -189,6 +189,13 @@ class TrafficNetwork:
         self._sample_base_seed = int(
             traffic_config.get('ev_sample_seed', 12345)
         )
+        # Stations whose demand is price-INELASTIC (mandatory long-trip
+        # charging, e.g. the corridor/service-area stations). See
+        # get_station_price_factors.
+        self.ev_price_inelastic_stations = [
+            int(s) for s in traffic_config.get(
+                'ev_price_inelastic_stations', [])
+        ]
 
         # --- EV vehicle types (heterogeneous charging behaviour) ---
         # Each type: {name, share, soc_min, soc_max, battery_kwh (opt),
@@ -1239,19 +1246,30 @@ class TrafficNetwork:
     
     def get_observation(self) -> np.ndarray:
         """
-        Get current observation [X_C, X_R].
-        
+        Get current observation [X_C, X_R] (+ per-station queue block if
+        queue_observations is enabled — the queue is a cross-step backlog the
+        agents must see for the state to be Markov).
+
         Returns:
-            Concatenated charging and regular link flows
+            Concatenated charging and regular link flows (+ queue scaled)
         """
-        return np.concatenate([
+        obs = [
             self.current_flows.charging_link_flows,
-            self.current_flows.regular_link_flows
-        ])
-    
+            self.current_flows.regular_link_flows,
+        ]
+        if self.queue_observations:
+            obs.append(
+                self.station_queue_vehicles.astype(np.float32)
+                * self.queue_observation_scale
+            )
+        return np.concatenate(obs)
+
     def get_observation_dim(self) -> int:
         """Get dimension of observation space"""
-        return len(self.charging_link_ids) + len(self.regular_link_ids)
+        dim = len(self.charging_link_ids) + len(self.regular_link_ids)
+        if self.queue_observations:
+            dim += len(self.station_queue_vehicles)
+        return dim
     
     def get_action_dim(self) -> int:
         """Get dimension of action space (number of toll links)"""
@@ -1266,15 +1284,27 @@ class TrafficNetwork:
         Used by the coupled env to scale station energy (grid load) and
         charging revenue; station choice itself already reacts to price via
         the softmin path cost.
+
+        Per-station beta: stations on the corridor (mandatory long-trip
+        charging) are price-INELASTIC (beta ~0 — those EVs must charge to
+        finish their trip), while urban stations respond to price. This makes
+        the instruments complementary: a uniform price cannot relieve
+        corridor congestion (mandatory demand), only the TN toll can divert
+        EVs to spare-capacity stations — so coordination genuinely requires
+        both agents.
         """
         base_price = float(
             self.config.get('system', {}).get('base_price', 150.0)
         )
         beta = getattr(self, 'ev_price_response_beta', 0.0)
+        corridor = set(getattr(self, 'ev_price_inelastic_stations', []))
         prices = np.asarray(self.current_charging_prices, dtype=np.float64)
         if len(prices) == 0:
             return np.ones(1)
-        factors = 1.0 - beta * (prices - base_price) / base_price
+        factors = np.ones_like(prices)
+        for s in range(len(prices)):
+            b = 0.1 if s in corridor else beta
+            factors[s] = 1.0 - b * (prices[s] - base_price) / base_price
         return np.clip(factors, 0.2, 1.0)
 
     def get_charging_demand(self) -> np.ndarray:

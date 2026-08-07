@@ -1,0 +1,37 @@
+Although the problems being addressed are potentially of interest to our readership, your manuscript does not meet the required quality standards to be considered for publication.
+
+ 
+
+Reviewer #1: This paper addresses proposes a vertical federated learning framework based on the SAC algorithm for privacy-preserving cooperative pricing in coupled power-transportation networks under high EV and fast-charging penetration. The topic is interesting, there are some comments,
+1. The charging load is defined as P_(j,t)^ch=E_B ∑x_(i,t)^c , with E_B given as fixed charging energy. However, the unit of x_(i,t)^c is not clearly specified. If it is a traffic rate (e.g., veh/h), then P_(j,t)^ch is a power quantity and subsequent cost/revenue calculations should consistently account for the 0.25 h time step. If it instead represents the vehicle count within each interval, then the notation and related traffic quantities should be revised accordingly. This dimensional ambiguity should be resolved to avoid scaling inconsistencies in the coupled simulation and reward calculation.
+2. The manuscript states that the DP noise standard deviation is set to 0.1 of the expected Q-value magnitude, and that this value is empirically determined to balance privacy and learning performance. Why is it set to 0.1? Is there any theoretical basis for this?
+3. In section 3.3.2, independent Gaussian noise is injected into each local Q-value to satisfy differential privacy. However, if the Q value is affected, it will directly influence the update of the network. Is it feasible to inject the Gaussian noise into the gradient?
+4. In section 3.2, it is mentioned that "To mitigate Q-value overestimation, SAC maintains twin Q-networks and uses the minimum for both target computation and policy improvement". However, the Gaussian noise is injected, which is affected the Q-value. Will it lead to a new problem of overestimation of the Q value?
+5. In Section 2.3.5.2, the reference label for Lemma 1 is displayed as an unresolved compilation error marked "(??)".
+
+
+
+Reviewer #3: 
+1. Fundamental flaw in methodology: the combination of Vertical Federated Learning (VFL) and SAC is unjustified
+- The core assumption of VFL is violated: VFL applies to scenarios where different participants hold different features of the same set of samples (e.g., Bank A has user income, Bank B has user credit history). In this problem, however, the PDN and TN hold completely different state spaces (grid load vs. traffic flow), and the samples are naturally aligned in time. This is essentially cross-domain cooperation, not vertically partitioned data. The authors' misclassification of this problem as VFL undermines the theoretical foundation of all subsequent privacy and collaboration designs.
+- The"decomposed critic + learnable mixer"already exists: This design is essentially value decomposition or a QMIX-type architecture, which is standard in multi-agent reinforcement learning (MARL). The authors repackage it as an innovation of VFL without proposing any substantive new mechanism. More seriously, such an architecture does not guarantee privacy by itself, because local Q-values may leak information about the original state (e.g., a specific traffic flow pattern maps to a specific Q-value range). The differential privacy (DP) noise added by the authors is only an ad hoc remedy, not an intrinsic privacy protection.
+
+2. Erroneous application of differential privacy (DP)
+- Incorrect placement of noise injection: The authors inject DP noise on the output of local Q‑values, rather than on gradients or model parameters. In standard federated learning, this does not satisfy the strict definition of differential privacy, because an attacker could infer the original state by querying the Q-value outputs multiple times. The authors provide no discussion of privacy budget consumption, query limits, or post‑processing immunity.
+- Unrigorous analysis of noise scale vs. utility: The sensitivity analysis in Fig. 7 shows that even a very small noise (σ=0.05) causes a drop in social welfare (1195 → ≈1190), and at σ=0.25 the drop is about 1.5%. The authors claim that "moderate noise is acceptable", but they do not provide quantifiable privacy guarantees (e.g., ε, δ values). A "privacy-preserving method" without quantifiable privacy guarantees is vacuous.
+
+3. Severely insufficient theoretical analysis (Section 3.5 and Appendix)
+- Overly idealized assumptions: Assumption 5 (local‑global decomposability) assumes that the true global Q‑function can be approximately decomposed into a weighted sum of local Q‑values with a bounded error ε_mix. However, in a strongly coupled, nonlinear system such as CPTN, there is no theoretical or experimental evidence supporting the feasibility of such a decomposition. The authors simply assume it as a premise, rendering the validity of all subsequent theorems dependent on an unverified assumption.
+- Convergence proof avoids the core difficulties: The convergence bound in Theorem 1 contains ε_app (function approximation error), which under the VFL architecture can grow exponentially with the dimension of the state space, yet the authors do not analyze its magnitude. The policy improvement bound in Theorem 2 depends on ε_mix, which could be very large in real systems, making the bound meaningless.
+- Lack of convergence analysis specific to federated learning: VFL involves asynchronous updates, communication delays, and data heterogeneity among multiple participants, all of which are completely ignored by the authors. The proof in the Appendix is essentially a straightforward transplant of single‑agent SAC convergence analysis and has nothing to do with VFL.
+
+4. Serious problems in experimental design and result presentation
+- Unfair baseline comparisons: The authors compare VFL-SAC with centralized CTDE (Centralized Training with Decentralized Execution) baselines (CTDE-SAC/TD3/DDPG). Those CTDE baselines require sharing raw data, while VFL-SAC does not--these are fundamentally different information conditions. The proper comparisons should be against independent learning without data sharing (Independent SAC), horizontal federated learning (e.g., FedAvg+SAC), or secure multi-party computation (MPC)-type methods. The current comparison only proves "sharing data is better than not sharing", which is trivial and novel-free.
+- Misleading "close" performance claim: On the large 46-141 network, VFL-SAC achieves a final return of 7588.3 vs. CTDE-SAC's 7635.9, a difference of 47.6 (≈0.6%). However, Fig. 10 shows significant differences in the learning curves (VFL-SAC converges slower, variance is larger). The authors do not report statistical significance tests (e.g., t-tests), nor do they provide standard deviations over multiple runs. A 0.6% difference in energy-system economic terms could represent tens to hundreds of thousands of dollars in loss, not "negligible".
+- Missing critical ablation studies:
+- No comparison against VFL-SAC without DP noise, making it impossible to isolate the utility loss caused solely by DP noise.
+- No comparison against charging-price-only vs. Congestion-toll-only control, making it difficult to separate the contributions of the two instruments.
+- No test under non-IID data scenarios (e.g., dramatically different traffic patterns across regions), which are the actual use cases for VFL.
+
+
+

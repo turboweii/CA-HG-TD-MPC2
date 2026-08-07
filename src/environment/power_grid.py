@@ -132,13 +132,19 @@ class PowerGrid:
 
         # Per-station observation block (for the hierarchical PDN actor). When
         # enabled, get_observation appends [EV_load, voltage, price_offset,
-        # (voltage_margin)] per FCS after the 5 aggregate features.
+        # (voltage_margin), (queue)] per FCS after the 5 aggregate features.
+        # Queue (from coupled_env via current_station_queues) makes the
+        # observation Markov w.r.t. the queue dynamics — without it the agent
+        # cannot see the backlog that its past actions created, and RL fails
+        # to learn (all SAC variants scored below the zero-action baseline).
         self.station_observations = bool(
             power_grid_config.get('station_observations', False)
         )
         self.station_feature_dim = int(
             power_grid_config.get('station_feature_dim', 3)
         )
+        # Per-station queue (vehicles) written by coupled_env each step.
+        self.current_station_queues = None
         # Deprecated: the aggregate observation now always uses the correct EV
         # load (get_observation reads current_ev_loads_mw directly). Kept for
         # config-file compatibility; has no effect.
@@ -1639,11 +1645,13 @@ class PowerGrid:
         if not self.station_observations:
             return aggregate
 
-        # Per-station block: [EV_load_MW, voltage, price_offset, (margin)] per
-        # FCS, laid out station-major and flattened after the 5 aggregates.
+        # Per-station block: [EV_load_MW, voltage, price_offset, (margin),
+        # (queue)] per FCS, laid out station-major and flattened after the 5
+        # aggregates.
         station_features = np.zeros(
             (self.num_fcs, self.station_feature_dim), dtype=np.float32
         )
+        queues = self.current_station_queues
         for fcs_idx, pdn_node in enumerate(self.fcs_pdn_nodes):
             station_features[fcs_idx, 0] = self.current_ev_loads_mw[fcs_idx]
             if (self.current_state is not None
@@ -1665,6 +1673,8 @@ class PowerGrid:
                 station_features[fcs_idx, 3] = min(
                     voltage - self.v_min, self.v_max - voltage
                 )
+            if self.station_feature_dim >= 5 and queues is not None:
+                station_features[fcs_idx, 4] = float(queues[fcs_idx])
         return np.concatenate([aggregate, station_features.reshape(-1)])
 
     def get_observation_dim(self) -> int:
