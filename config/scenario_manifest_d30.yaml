@@ -1,0 +1,55 @@
+# Scenario manifest generation config (plan §3.3 / §3.4).
+#
+# The manifest is a JSONL file of EpisodeScenario objects; every episode of
+# every split is fully described (day_factors + events), so replaying it is
+# exact and requires no resampling.  base_config supplies the environment
+# (day-factor distributions, pv_nodes, pools) the manifest is consistent with.
+#
+# base_config MUST be a STOCHASTIC config (config_smart_d30.yaml): demand,
+# renewable, load and EV-population uncertainty are all enabled, so the
+# manifest's 900 days span a real multi-day distribution (weather categories,
+# demand multipliers, per-OD factors, load factors, EV episode seeds) on top
+# of the event overlays.  A deterministic base would collapse all days to
+# one set of day factors (only events would vary) — failing the plan's
+# multi-scenario objective.
+
+manifest:
+  base_config: config/config_smart_d30.yaml
+  data_dir: data/scalability_data
+  output: data/scenarios/manifest_d30.jsonl
+
+  # Generator rng anchor; per-split streams derive from it deterministically.
+  seed: 0
+  episode_length: 96
+
+  # Days per split (plan §3.4).  Normal (event-free) days are part of
+  # train-id so the world model also learns the no-event baseline.
+  # Test splits are 100 days each — the formal CVaR/OOD evaluation set.
+  num_days:
+    train-id: 300
+    val-id: 100
+    test-id: 100
+    test-ood-severity: 100
+    test-ood-location: 100
+    test-ood-combination: 100
+    test-ood-sequential: 100
+
+  # Fraction of days WITHOUT events, per split.  Applied as an EXACT count
+  # (round(fraction * num_days) days), not per-day Bernoulli sampling, so
+  # the split composition is part of the dataset definition.
+  normal_fraction:
+    train-id: 0.35
+    val-id: 0.20
+    test-id: 0.20
+    test-ood-severity: 0.0
+    test-ood-location: 0.0
+    test-ood-combination: 0.0
+    test-ood-sequential: 0.0
+
+  # Event timing (steps).  start_window leaves margins so pre/post-event
+  # trajectory comparisons are possible.  pv_drop is biased into daylight
+  # hours by the generator (PV output is 0 at night).
+  start_window: [12, 84]
+  duration: [4, 16]
+  ramp_probability: 0.30
+  recovery_steps: [4, 12]

@@ -21,6 +21,7 @@ import yaml
 
 from src.environment.coupled_env import CoupledEnvironment
 from src.rl.sac import SACAgent
+from src.rl.physics_projection import physics_projection
 
 
 def run_policy(env, pa_fn, ta_fn, episodes=5):
@@ -32,6 +33,8 @@ def run_policy(env, pa_fn, ta_fn, episodes=5):
         done = False
         while not done:
             a_pdn, a_tn = pa_fn(obs_pdn, obs_tn)
+            a_pdn, a_tn = physics_projection(
+                a_pdn, obs_pdn, a_tn, obs_tn)
             obs_pdn2, obs_tn2, r, done, info = env.step(a_pdn, a_tn)
             rc = info["reward_components"]
             tn_info = info["traffic"]
@@ -68,7 +71,8 @@ def main():
     # --- trained independent SAC ---
     norm = np.load(os.path.join(args.model_dir, "norm.npz"))
     pdn = SACAgent(env.get_pdn_observation_dim(), pa_dim, device=args.device)
-    tn = SACAgent(env.get_tn_observation_dim(), ta_dim, device=args.device)
+    tn = SACAgent(env.get_tn_observation_dim() + 1, ta_dim,
+                  device=args.device)
     pdn.load(os.path.join(args.model_dir, "pdn"))
     tn.load(os.path.join(args.model_dir, "tn"))
     eps = 1e-5
@@ -78,7 +82,8 @@ def main():
     def sac_fn(obs_pdn, obs_tn):
         a_pdn = pdn.act((obs_pdn - norm["pdn_mean"]) / pdn_scale,
                         deterministic=True)
-        a_tn = tn.act((obs_tn - norm["tn_mean"]) / tn_scale,
+        tn_state = np.concatenate([[obs_pdn[0]], obs_tn])
+        a_tn = tn.act((tn_state - norm["tn_mean"]) / tn_scale,
                       deterministic=True)
         return a_pdn, a_tn
 

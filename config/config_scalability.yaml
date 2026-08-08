@@ -169,5 +169,4 @@ uncertainty:
   demand_uncertainty: false
   renewable_uncertainty: false
   load_uncertainty: false
-  equipment_failure: false
   use_fixed_seed: false

@@ -4,8 +4,7 @@ Unlike the independent variant, here both agents see the FULL observation
 (power-grid + traffic concatenated) and optimize the SAME shared objective
 (the legacy social-welfare reward). Only the action spaces stay split
 (PDN controls prices, TN controls tolls). This is the "open information"
-joint baseline: no privacy, no information asymmetry — the upper bound
-that privacy-preserving methods will be compared against.
+joint baseline: the full-information upper bound for coordination.
 
 Usage:
     python train_interactive_sac.py --config config/config_scalability.yaml \
@@ -24,6 +23,7 @@ import yaml
 
 from src.environment.coupled_env import CoupledEnvironment
 from src.rl.sac import SACAgent
+from src.rl.physics_projection import physics_projection
 
 
 class RunningNorm:
@@ -59,6 +59,8 @@ def evaluate(env, pdn, tn, norm_full, n_episodes=3, reward_scale=1.0):
             full = np.concatenate([obs_pdn, obs_tn])
             a_pdn = pdn.act(norm_full(full), deterministic=True)
             a_tn = tn.act(norm_full(full), deterministic=True)
+            a_pdn, a_tn = physics_projection(
+                a_pdn, obs_pdn, a_tn, obs_tn)
             obs_pdn2, obs_tn2, r, done, info = env.step(a_pdn, a_tn)
             rc = info["reward_components"]
             tn_info = info["traffic"]
@@ -89,7 +91,7 @@ def main():
     p.add_argument("--buffer-capacity", type=int, default=200_000)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--gamma", type=float, default=0.99)
-    p.add_argument("--reward-scale", type=float, default=100.0)
+    p.add_argument("--reward-scale", type=float, default=100000.0)
     p.add_argument("--updates-per-step", type=int, default=1)
     p.add_argument("--warmup-steps", type=int, default=2000)
     p.add_argument("--station-observations", action="store_true")
@@ -133,19 +135,20 @@ def main():
             full = np.concatenate([obs_pdn, obs_tn])
             a_pdn = pdn.act(norm_full(full))
             a_tn = tn.act(norm_full(full))
+            a_pdn, a_tn = physics_projection(
+                a_pdn, obs_pdn, a_tn, obs_tn)
             obs_pdn2, obs_tn2, r, done, info = env.step(a_pdn, a_tn)
             full2 = np.concatenate([obs_pdn2, obs_tn2])
             r_shared = r / rs
 
-            n_full = norm_full(full)
-            pdn.buffer.push(n_full, a_pdn, r_shared, norm_full(full2), done)
-            tn.buffer.push(n_full, a_tn, r_shared, norm_full(full2), done)
+            pdn.buffer.push(full, a_pdn, r_shared, full2, done)
+            tn.buffer.push(full, a_tn, r_shared, full2, done)
             norm_full.update(full)
 
             if global_step >= args.warmup_steps:
                 for _ in range(args.updates_per_step):
-                    pdn.update(args.batch_size)
-                    tn.update(args.batch_size)
+                    pdn.update(args.batch_size, norm_full)
+                    tn.update(args.batch_size, norm_full)
 
             ep_reward += r
             obs_pdn, obs_tn = obs_pdn2, obs_tn2

@@ -4,12 +4,15 @@ Combines Traffic Network and Power Grid environments.
 Computes the shared social welfare reward function.
 """
 
+import copy
 import numpy as np
 from typing import Dict, Tuple, Optional
 from dataclasses import dataclass
 
 from .traffic_network import TrafficNetwork
 from .power_grid import PowerGrid
+from .scenario import EpisodeScenario
+from .event_engine import compute_modifiers, active_events
 from ..utils.data_loader import DataLoader
 from ..utils.uncertainty import UncertaintyManager, DemandElasticityModel
 
@@ -32,13 +35,21 @@ class CoupledEnvironment:
     - Provides separate observations for each agent
     """
     
-    def __init__(self, data_dir: str = "data", config: Optional[dict] = None):
+    def __init__(self, data_dir: str = "data", config: Optional[dict] = None,
+                 seed: Optional[int] = None,
+                 scenario: Optional[EpisodeScenario] = None):
         """
         Initialize coupled environment.
-        
+
         Args:
             data_dir: Path to data directory
             config: Configuration dictionary
+            seed: Random seed for the uncertainty manager
+            scenario: EpisodeScenario (from a manifest) or None.  When given,
+                the episode is fully determined by the manifest: day factors
+                are applied verbatim and scenario events are injected via the
+                EventEngine; nothing is resampled.  None keeps the stochastic
+                day sampling path.
         """
         self.config = config or self._default_config()
         
@@ -51,8 +62,15 @@ class CoupledEnvironment:
         self.power_grid = PowerGrid(self.data_loader, self.config)
         
         # Uncertainty and elasticity managers
-        self.uncertainty_manager = UncertaintyManager(self.config)
+        self.uncertainty_manager = UncertaintyManager(self.config, seed=seed)
         self.demand_elasticity = DemandElasticityModel(self.config)
+
+        # Scenario (manifest) for this episode, or None for the stochastic
+        # day-sampling path.
+        # Deep-copy boundary: EpisodeScenario is frozen but carries mutable
+        # day_factors/background dicts; the env owns its copy so sharing a
+        # scenario object across environments or workers cannot mutate it.
+        self.scenario = copy.deepcopy(scenario) if scenario is not None else None
         
         # Episode settings
         env_config = self.config.get('environment', {})
@@ -65,6 +83,10 @@ class CoupledEnvironment:
         
         # State
         self.current_state: Optional[CoupledState] = None
+
+    def seed(self, seed: int) -> None:
+        """Reset only this environment's scenario stream."""
+        self.uncertainty_manager.seed(seed)
     
     def _default_config(self) -> dict:
         """Get default configuration"""
@@ -167,14 +189,53 @@ class CoupledEnvironment:
             tn_obs: Traffic network observation [X_C, X_R]
         """
         self.current_step = 0
-        
-        # Sample uncertainty for this episode
-        uncertainty_state = self.uncertainty_manager.reset()
-        
-        # Apply demand uncertainty to OD pairs
+
+        if self.scenario is not None:
+            # Scenario mode: the manifest is the authority for every
+            # episode-level exogenous factor and event.  Nothing is
+            # resampled — replaying the same manifest reproduces the same
+            # episode exactly (acceptance criterion).  Background incidents
+            # (the base config's fixed congestion events) are written into
+            # the manifest at generation time, so the manifest is fully
+            # self-contained; hand-built scenarios with background_events=None
+            # fall back to the config's fixed set (an empty tuple means
+            # explicitly no background events — no fallback).  No jitter is
+            # applied (jitter is uncertainty).
+            self.uncertainty_manager.set_day_factors(self.scenario.day_factors)
+            episode_seed = int(self.scenario.day_factors['episode_seed'])
+            bg = self.scenario.background_events
+            if bg is None:  # not provided -> the config's fixed set
+                bg = self.traffic_network._congestion_events
+            self.traffic_network.episode_congestion_events = [
+                dict(ev) for ev in bg]
+        else:
+            # Stochastic path: sample a fresh day (weather, demand multiplier,
+            # per-OD factors, load multipliers, episode seed) in one place.
+            uncertainty_state = self.uncertainty_manager.reset(
+                num_od_pairs=(self.data_loader.od_pair_data.num_pairs
+                              if self.data_loader.od_pair_data is not None
+                              else 0),
+                num_nodes=self.power_grid.num_nodes,
+            )
+            episode_seed = uncertainty_state['episode_seed']
+            # Randomize exogenous incidents and the virtual-EV population per
+            # day.  The operational and reference computations share the same
+            # episode seed, so reward baselines remain action-independent and
+            # comparable.
+            self.traffic_network.episode_congestion_events = \
+                self.uncertainty_manager.sample_events(
+                    self.traffic_network._congestion_events,
+                    self.episode_length)
+
+        self.traffic_network.set_episode_seed(episode_seed)
+
+        # Apply the episode's day factors (sampled or manifest-stored) to the
+        # OD pairs.  Shared application code (apply_demand_factors), so the
+        # manifest day is exactly the day the stochastic path would sample.
         if self.data_loader.od_pair_data is not None:
             base_demand = self.data_loader.od_pair_data.base_demand.copy()
-            uncertain_demand = self.uncertainty_manager.sample_demand_uncertainty(base_demand)
+            uncertain_demand = self.uncertainty_manager.apply_demand_factors(
+                base_demand)
             # Update current demand
             self.data_loader.od_pair_data.demand = uncertain_demand
             # Episode-level demand baseline (after uncertainty, before price/toll
@@ -184,19 +245,22 @@ class CoupledEnvironment:
             # across steps (e.g. a constant +5% price decays EV demand to ~0
             # over 96 steps instead of holding a constant response).
             self._episode_base_demand = uncertain_demand.copy()
-        
+
+            # Fixed, exogenous demand used by the controller-independent
+            # free-flow reference.  It is sampled once per episode (so
+            # non-IID demand scenarios receive their own fair reference) and
+            # is never changed by price/toll actions.
+            self.traffic_network.reference_od_demand = uncertain_demand.copy()
+
         # Apply renewable uncertainty (will be used in power_grid.step())
         # Store in power_grid for use during episode
-        self.power_grid.current_weather_factor = uncertainty_state['weather_factor']
-        
-        # Apply household load uncertainty
-        # Sample per-node multipliers for this episode
-        load_multipliers = np.random.normal(1.0, 
-            self.uncertainty_manager.load_noise_std, 
-            size=self.power_grid.num_nodes) if self.uncertainty_manager.load_uncertainty else None
-        if load_multipliers is not None:
-            load_multipliers = np.maximum(load_multipliers, 0.5)  # At least 50% load
-        self.power_grid.current_load_multipliers = load_multipliers
+        self.power_grid.current_weather_factor = (
+            self.uncertainty_manager.current_weather_factor)
+
+        # Apply household load day factors (per-node multipliers)
+        load_multipliers = self.uncertainty_manager.current_load_multipliers
+        self.power_grid.current_load_multipliers = (
+            load_multipliers if load_multipliers.size > 0 else None)
         
         tn_obs = self.traffic_network.reset()
         pdn_obs = self.power_grid.reset()
@@ -226,6 +290,16 @@ class CoupledEnvironment:
             done: Whether episode is finished
             info: Additional information
         """
+        # Scenario events: compute THIS step's modifiers and push them to the
+        # sub-environments BEFORE any physics (assignment, power flow, queue
+        # service).  EventEngine is a pure function of (scenario, t): no state
+        # is mutated by it, so steps with no active events are byte-identical
+        # to the no-scenario baseline and nothing leaks after an event ends.
+        if self.scenario is not None:
+            mods = compute_modifiers(self.scenario, self.current_step)
+            self.traffic_network.set_scenario_modifiers(mods)
+            self.power_grid.set_scenario_modifiers(mods)
+
         # Process actions
         charging_prices = self._process_pdn_action(pdn_action)
         tolls = self._process_tn_action(tn_action)
@@ -286,7 +360,6 @@ class CoupledEnvironment:
             ev_charging_demand=ev_charging_demand * self._station_pf,
             time_step=self.current_step
         )
-
         # PDN service cap (bidirectional coupling). If a station's PDN node
         # voltage is below the limit, the grid cannot physically deliver that
         # much charging power, so the PDN restricts the station's service to
@@ -294,6 +367,33 @@ class CoupledEnvironment:
         # queue (-> unserved). EV charging is the TN<->PDN carrier. Then re-step
         # the power grid with the PDN-capped demand for accurate voltages.
         ev_charging_demand = self._apply_pdn_service_cap(ev_charging_demand)
+        # The TN step observation was assembled before the PDN service cap.
+        # Derating can return vehicles to station queues, so refresh the TN
+        # observation after the bidirectional coupling update; otherwise the
+        # returned state hides the very backlog used by the reward.
+        tn_obs = self.traffic_network.get_observation()
+        # Refresh every TN diagnostic changed by the PDN derating pass.  The
+        # original tn_info was built before apply_pdn_power_factors reran queue
+        # service and charging-link times.
+        tn_info['avg_travel_time'] = float(np.mean(
+            self.traffic_network.current_flows.link_times
+        ))
+        tn_info['total_travel_time'] = float(np.sum(
+            self.traffic_network.current_flows.link_flows
+            * self.traffic_network.current_flows.link_times
+        ))
+        tn_info['congestion_index'] = (
+            self.traffic_network._compute_congestion_index()
+        )
+        tn_info['served_charging_demand'] = float(np.sum(
+            self.traffic_network.station_served_rate
+        ))
+        tn_info['station_queue_vehicles'] = (
+            self.traffic_network.station_queue_vehicles.copy()
+        )
+        tn_info['total_queue_vehicles'] = float(np.sum(
+            self.traffic_network.station_queue_vehicles
+        ))
         self.power_grid.coupling_constant = self._avg_energy_mwh
         # Expose station queues to the PDN observation (Markov-ize the state).
         self.power_grid.current_station_queues = (
@@ -304,6 +404,15 @@ class CoupledEnvironment:
             ev_charging_demand=ev_charging_demand * self._station_pf,
             time_step=self.current_step
         )
+        # The returned observation is s_{t+1}. PowerGrid computes its physical
+        # channels from step t, so advance only the public clock channel here;
+        # otherwise the next decision observes t while the environment executes
+        # t+1 (a one-step time-feature lag).
+        pdn_obs = pdn_obs.copy()
+        pdn_obs[0] = min(
+            (self.current_step + 1) / max(float(self.episode_length), 1.0),
+            1.0,
+        )
 
         # Compute shared reward
         reward = self._compute_reward(
@@ -312,11 +421,22 @@ class CoupledEnvironment:
             tn_info=tn_info,
             pdn_info=pdn_info
         )
+        # Compute diagnostics at the identical decision index. In particular,
+        # the terminal-queue penalty is keyed to current_step; evaluating this
+        # after incrementing the clock made logged cost disagree with reward.
+        reward_components = self._get_reward_components(
+            charging_prices, ev_charging_demand, tn_info, pdn_info
+        )
         
-        # Update state
+        # Update state.  decision_step is the index everything in THIS step
+        # was computed at (physics, reward, observations); the clock is
+        # advanced after, and event metadata must describe decision_step, not
+        # the incremented value (otherwise labels run one step ahead and leak
+        # future event state into change-point / context metrics).
+        decision_step = self.current_step
         self.current_step += 1
         done = self.current_step >= self.episode_length
-        
+
         self.current_state = CoupledState(
             pdn_state=pdn_obs,
             tn_state=tn_obs,
@@ -334,9 +454,15 @@ class CoupledEnvironment:
             'avg_energy_mwh': getattr(self, '_avg_energy_mwh', self.e_bar),
             # Station-level price-response factors (charge energy at each FCS).
             'station_price_factors': self._station_pf.copy(),
-            'reward_components': self._get_reward_components(
-                charging_prices, ev_charging_demand, tn_info, pdn_info
-            )
+            'reward_components': reward_components,
+            # Scenario bookkeeping.  topology_id is 'base' in phase 1
+            # (derating keeps the topology connected; N-1 reconfiguration is
+            # a later phase).
+            'scenario_id': (self.scenario.scenario_id
+                            if self.scenario is not None else None),
+            'active_events': (active_events(self.scenario, decision_step)
+                              if self.scenario is not None else []),
+            'topology_id': 'base',
         }
         
         return pdn_obs, tn_obs, reward, done, info
@@ -430,6 +556,26 @@ class CoupledEnvironment:
 
         return tolls
     
+    def _controllable_travel_time(self, tn_info: dict) -> float:
+        """Controller-relevant travel delay (vehicle-hours): actual system
+        travel time minus the free-flow baseline.
+
+        The free-flow component (unavoidable network traversal plus rated-power
+        charging service time) is independent of pricing/tolling, so it is an
+        uncontrollable offset in the objective. Measured at the working point it
+        dominates (~86%) the total travel-time cost, which both buries the RL
+        coordination signal and inflates the reported number. Rewarding only the
+        delay above free flow — BPR congestion, voltage-induced service
+        derating, and queue waiting — gives a strong, learnable signal with no
+        change to physical units. Optional ``travel_time_cap`` bounds the delay.
+        """
+        total_tt = float(tn_info.get('total_travel_time', 0.0))
+        ff_tt = float(tn_info.get('total_free_flow_travel_time', 0.0))
+        delay = max(0.0, total_tt - ff_tt)
+        if self.travel_time_cap is not None:
+            delay = min(delay, float(self.travel_time_cap))
+        return delay
+
     def _compute_reward(self, charging_prices: np.ndarray, ev_demand: np.ndarray,
                         tn_info: dict, pdn_info: dict) -> float:
         """
@@ -536,10 +682,7 @@ class CoupledEnvironment:
         )
         
         if self.reward_formulation == 'operator_split':
-            total_travel_time = tn_info.get('total_travel_time', 0.0)
-            if self.travel_time_cap is not None:
-                total_travel_time = min(float(total_travel_time), self.travel_time_cap)
-            travel_cost = self.value_of_time * total_travel_time * dt
+            travel_cost = self.value_of_time * self._controllable_travel_time(tn_info) * dt
             carbon_cost_pdn = carbon_emission_energy * self.carbon_price * dt
             carbon_cost_tn = carbon_emission_gv * self.carbon_price * dt
             toll_revenue = float(tn_info.get('toll_revenue', 0.0))  # already $/step
@@ -552,10 +695,7 @@ class CoupledEnvironment:
             # UTO cost: ω × Σ(flow × travel_time) — full travel time, flow-weighted
             # PDO cost: μ_loss × power_loss — network active power loss
             # Revenue: charging + household + toll (user requirement)
-            total_travel_time = tn_info.get('total_travel_time', 0.0)
-            if self.travel_time_cap is not None:
-                total_travel_time = min(float(total_travel_time), self.travel_time_cap)
-            travel_time_cost = self.value_of_time * total_travel_time * dt
+            travel_time_cost = self.value_of_time * self._controllable_travel_time(tn_info) * dt
 
             power_loss_pu = pdn_info.get('power_loss', 0.0)
             base_mva = self.config.get('system', {}).get('base_mva', 10.0)
@@ -578,17 +718,18 @@ class CoupledEnvironment:
             # revenue are operator income (internal transfers) that do not create
             # social value, so they are excluded. Maximizing this is equivalent to
             # minimizing the real system cost: generation + energy purchase + user
-            # travel time + network losses + carbon + voltage/branch violations +
-            # unserved/queue. This is the honest, non-inflated objective.
-            total_travel_time = tn_info.get('total_travel_time', 0.0)
-            if self.travel_time_cap is not None:
-                total_travel_time = min(float(total_travel_time), self.travel_time_cap)
-            travel_cost = self.value_of_time * total_travel_time * dt
+            # travel DELAY (actual - free-flow; the free-flow traversal is an
+            # uncontrollable offset, see _controllable_travel_time) + network
+            # losses + carbon + voltage/branch violations + unserved/queue.
+            # This is the honest, non-inflated, controller-relevant objective.
+            travel_cost = self.value_of_time * self._controllable_travel_time(tn_info) * dt
             power_loss_pu = pdn_info.get('power_loss', 0.0)
             base_mva = self.config.get('system', {}).get('base_mva', 10.0)
             power_loss_cost = self.power_loss_price * (power_loss_pu * base_mva) * dt
+            branch_violation = pdn_info.get('branch_violation', 0.0)
             return -(total_gen_cost + travel_cost + power_loss_cost
-                     + carbon_cost + voltage_violation + queue_penalty)
+                     + carbon_cost + voltage_violation + branch_violation
+                     + queue_penalty)
 
         # Legacy social welfare (includes both EV charging and household revenue)
         reward = total_revenue - total_gen_cost - congestion_cost - carbon_cost - voltage_violation - queue_penalty
@@ -629,9 +770,9 @@ class CoupledEnvironment:
 
         # --- Operator-split PROFIT objectives (IPSO/ITSO) ---
         total_travel_time = tn_info.get('total_travel_time', 0.0)
-        if self.travel_time_cap is not None:
-            total_travel_time = min(float(total_travel_time), self.travel_time_cap)
-        travel_cost = self.value_of_time * total_travel_time * dt
+        free_flow_tt = float(tn_info.get('total_free_flow_travel_time', 0.0))
+        controllable_tt = self._controllable_travel_time(tn_info)
+        travel_cost = self.value_of_time * controllable_tt * dt
         carbon_cost_pdn = carbon_emission_energy * self.carbon_price * dt
         carbon_cost_tn = carbon_emission_gv * self.carbon_price * dt
         toll_revenue = float(tn_info.get('toll_revenue', 0.0))  # already $/step
@@ -644,6 +785,29 @@ class CoupledEnvironment:
         base_mva = self.config.get('system', {}).get('base_mva', 10.0)
         power_loss_mw = power_loss_pu * base_mva
         power_loss_cost = self.power_loss_price * power_loss_mw * dt
+
+        # Queue / unserved cost, reproduced with the same post-PDN-cap
+        # quantities as _compute_reward so the reported real_social_cost is
+        # exactly the cost optimized by transfer_neutral.
+        required_charging = float(tn_info.get('required_charging_demand', 0.0))
+        served_charging = float(np.sum(ev_demand))
+        unserved_charging = max(0.0, required_charging - served_charging)
+        unserved_charging_cost = (
+            self.unserved_energy_price * e_bar * unserved_charging * dt
+        )
+        queue_vehicles = float(np.sum(
+            self.traffic_network.station_queue_vehicles
+        ))
+        queue_holding_cost = self.queue_holding_price * queue_vehicles * dt
+        terminal_queue_cost = 0.0
+        if self.current_step == self.episode_length - 1:
+            terminal_queue_cost = (
+                self.terminal_unserved_energy_price * e_bar * queue_vehicles
+            )
+        queue_penalty = (
+            unserved_charging_cost + queue_holding_cost + terminal_queue_cost
+        )
+        branch_violation = pdn_info.get('branch_violation', 0.0)
 
         return {
             # Revenue breakdown (per time step)
@@ -666,6 +830,8 @@ class CoupledEnvironment:
 
             # Operator-split objectives (IPSO / ITSO)
             'total_travel_time': total_travel_time,
+            'total_free_flow_travel_time': free_flow_tt,
+            'controllable_travel_time': controllable_tt,
             'r_pdn': r_pdn,
             'r_tn': r_tn,
             'social_welfare': social_welfare,
@@ -674,9 +840,13 @@ class CoupledEnvironment:
             # real_social_cost = actual resource consumption / externalities.
             'transfer_revenue': total_revenue + toll_revenue,
             'real_social_cost': (local_gen_cost + grid_purchase_cost + travel_cost
-                                 + power_loss_cost + carbon_cost + congestion_cost
-                                 + voltage_violation
-                                 + pdn_info.get('branch_violation', 0.0)),
+                                 + power_loss_cost + carbon_cost
+                                 + voltage_violation + branch_violation
+                                 + queue_penalty),
+            'queue_penalty': queue_penalty,
+            'unserved_charging_cost': unserved_charging_cost,
+            'queue_holding_cost': queue_holding_cost,
+            'terminal_queue_cost': terminal_queue_cost,
 
             # Additional info
             'carbon_emission': carbon_emission * dt,

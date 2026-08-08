@@ -159,6 +159,16 @@ class PowerGrid:
         # PV nodes
         self.pv_nodes = power_grid_config.get('pv_nodes', [9, 12])
 
+        # Scenario (EventEngine) per-step modifiers: branch derating (branch
+        # index -> thermal capacity factor), PV drop (source index -> remaining
+        # factor), load spike (PDN bus id -> multiplier).  Neutral == empty
+        # dict == base limits / base generation / base load.  Set every step
+        # by set_scenario_modifiers and cleared on reset so a non-scenario
+        # episode can never inherit another episode's events.
+        self._branch_derate: dict = {}
+        self._pv_drop_factors: dict = {}
+        self._load_spike_factors: dict = {}
+
         # Residential load scaling. The household data (~10 MW) far exceeds the
         # IEEE-33 design load (~3.7 MW); with standard impedances this collapses
         # voltage to ~0.7 pu. Scaling load down to the network's design level
@@ -385,6 +395,16 @@ class PowerGrid:
             Initial observation [t, P_dg, P_res, P_ev, P_h]
         """
         self.current_time_step = 0
+        # Clear all episode-coupled station state.  Without this, reset() could
+        # return a station observation containing the previous day's final EV
+        # load even though the initial power flow correctly used zero EV load.
+        self.current_ev_loads_mw = np.zeros(self.num_fcs, dtype=np.float64)
+        # Scenario events are per-step overlays; a fresh episode starts with
+        # none (the initial power flow below must use base limits/generation/
+        # load, plus the episode day factors set by CoupledEnvironment).
+        self._branch_derate = {}
+        self._pv_drop_factors = {}
+        self._load_spike_factors = {}
         
         # Initialize charging prices to base price
         self.current_charging_prices = np.ones(self.num_fcs) * self.base_price
@@ -399,6 +419,26 @@ class PowerGrid:
         
         return self.get_observation()
     
+    def set_scenario_modifiers(self, mods: dict) -> None:
+        """Store THIS STEP's scenario modifiers (computed by the EventEngine).
+
+        Only the power-grid keys are consumed here (branch_derate, pv_factor,
+        load_factor); traffic keys are ignored.  Called by
+        CoupledEnvironment.step before the power flow so the violation report
+        and the renewable/load sampling all see the same factors.
+        """
+        self._branch_derate = dict(mods.get('branch_derate', {}))
+        self._pv_drop_factors = dict(mods.get('pv_factor', {}))
+        self._load_spike_factors = dict(mods.get('load_factor', {}))
+
+    def _branch_p_limit(self, branch_idx: int) -> float:
+        """Effective branch active-power limit: base limit x scenario derating."""
+        return self.branch_p_max[branch_idx] * self._branch_derate.get(branch_idx, 1.0)
+
+    def _branch_q_limit(self, branch_idx: int) -> float:
+        """Effective branch reactive-power limit: base limit x scenario derating."""
+        return self.branch_q_max[branch_idx] * self._branch_derate.get(branch_idx, 1.0)
+
     def step(self, charging_prices: np.ndarray, ev_charging_demand: np.ndarray,
              time_step: int) -> Tuple[np.ndarray, dict]:
         """
@@ -718,8 +758,8 @@ class PowerGrid:
         # Branch flow constraint violation: -P^l_max <= P^l <= P^l_max
         branch_violation = 0.0
         for branch_idx in range(self.num_branches):
-            p_over = max(0, abs(branch_p_flow[branch_idx]) - self.branch_p_max[branch_idx])
-            q_over = max(0, abs(branch_q_flow[branch_idx]) - self.branch_q_max[branch_idx])
+            p_over = max(0, abs(branch_p_flow[branch_idx]) - self._branch_p_limit(branch_idx))
+            q_over = max(0, abs(branch_q_flow[branch_idx]) - self._branch_q_limit(branch_idx))
             branch_violation += (p_over**2 + q_over**2)
         branch_violation *= 100.0  # Penalty coefficient
         
@@ -936,8 +976,8 @@ class PowerGrid:
         # Branch violation
         branch_violation = 0.0
         for branch_idx in range(self.num_branches):
-            p_over = max(0, abs(branch_p_flow[branch_idx]) - self.branch_p_max[branch_idx])
-            q_over = max(0, abs(branch_q_flow[branch_idx]) - self.branch_q_max[branch_idx])
+            p_over = max(0, abs(branch_p_flow[branch_idx]) - self._branch_p_limit(branch_idx))
+            q_over = max(0, abs(branch_q_flow[branch_idx]) - self._branch_q_limit(branch_idx))
             branch_violation += (p_over**2 + q_over**2)
         branch_violation *= 100.0
         
@@ -1165,8 +1205,8 @@ class PowerGrid:
         
         branch_violation = 0.0
         for branch_idx in range(self.num_branches):
-            p_over = max(0, abs(branch_p_flow[branch_idx]) - self.branch_p_max[branch_idx])
-            q_over = max(0, abs(branch_q_flow[branch_idx]) - self.branch_q_max[branch_idx])
+            p_over = max(0, abs(branch_p_flow[branch_idx]) - self._branch_p_limit(branch_idx))
+            q_over = max(0, abs(branch_q_flow[branch_idx]) - self._branch_q_limit(branch_idx))
             branch_violation += (p_over**2 + q_over**2)
         branch_violation *= 100.0
         
@@ -1514,7 +1554,17 @@ class PowerGrid:
         # Apply weather uncertainty
         if hasattr(self, 'current_weather_factor'):
             generation_mw = generation_mw * self.current_weather_factor
-        
+
+        # Scenario PV drop: per-source remaining factor (neutral == 1.0).
+        # Note: generation[:, t] is a view into the loaded data; the
+        # multiplication above already produced a fresh array, so in-place
+        # factor application here cannot pollute the data.
+        if self._pv_drop_factors:
+            factors = np.array(
+                [self._pv_drop_factors.get(i, 1.0)
+                 for i in range(generation_mw.size)])
+            generation_mw = generation_mw * factors
+
         return generation_mw
     
     def _get_residential_load(self, time_step: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -1539,8 +1589,12 @@ class PowerGrid:
                 if bus_idx in self.node_to_idx:
                     node_idx = self.node_to_idx[bus_idx]
                     if node_idx < self.num_nodes:
-                        p_loads[node_idx] = household_data.p_load[i, t]
-                        q_loads[node_idx] = household_data.q_load[i, t]
+                        # Scenario load spike: per-bus multiplier on the base
+                        # load (neutral == 1.0), layered under the episode
+                        # day multipliers below.
+                        spike = self._load_spike_factors.get(int(bus_idx), 1.0)
+                        p_loads[node_idx] = household_data.p_load[i, t] * spike
+                        q_loads[node_idx] = household_data.q_load[i, t] * spike
             
             # Apply load uncertainty if available
             if self.current_load_multipliers is not None:
@@ -1616,7 +1670,13 @@ class PowerGrid:
         Returns:
             Power grid state observation
         """
-        t = self.current_time_step / 24.0  # Normalized time
+        # current_time_step is a decision-step index (0..95 for a 15-minute
+        # day), not an hour.  Normalize by the episode length so all actors and
+        # critic feature bounds consistently see time in [0, 1).
+        episode_length = float(
+            self.config.get('environment', {}).get('episode_length', 96)
+        )
+        t = self.current_time_step / max(episode_length, 1.0)
         
         # Distributed generation (total conventional generation)
         p_dg = np.sum(self.current_state.p_gen) if self.current_state else 0.0

@@ -1,2 +1,1 @@
-# FL-SAC: Federated Learning with Soft Actor-Critic
-# for Power Grid and Traffic Network Coupling Optimization
+# RiskSafe coupled power-traffic control: SAC baselines and world-model RL.

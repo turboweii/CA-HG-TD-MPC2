@@ -1,8 +1,8 @@
-"""Train CTDE SAC (centralized critic, full information) on the 141-bus env.
+"""Train centralized or CTDE SAC on the coupled environment.
 
-Both actors see the FULL observation; one shared centralized critic learns
-the social-welfare value of (full_obs, price_action, toll_action). This is
-the "open information" upper bound for the privacy-preserving methods.
+The default is standard CTDE: local actors and a full-information joint
+critic.  ``--actor-observation full`` is centralized execution and supplies
+the open-information upper bound.
 
 Usage:
     python train_ctde_sac.py --config config/config_scalability.yaml \
@@ -21,8 +21,10 @@ import yaml
 
 from src.environment.coupled_env import CoupledEnvironment
 from src.rl.sac_ctde import CTDESAC
-from src.rl.secretsharing import SecretSharer
-from src.rl.rdp import optimal_epsilon
+from src.rl.physics_projection import physics_projection
+from src.utils.benchmarks import (
+    measure_neutral_reward, delta_cost_kpd, delta_cost_pct,
+)
 
 
 class RunningNorm:
@@ -45,32 +47,26 @@ class RunningNorm:
                 / np.sqrt(var + self.eps)).astype(np.float32)
 
 
-def _agg_state(obs_pdn, obs_tn, sharer, rng=None):
-    """State aggregation. Plain: concat. SMC: additive secret sharing —
-    each party encodes its state, splits into shares, the server sums the
-    shares and decodes to the (reconstructed) concatenated state. The server
-    sees the state (trusted-server model); parties never see each other's."""
-    if sharer is None:
-        return np.concatenate([obs_pdn, obs_tn])
-    if rng is None:
-        rng = np.random.default_rng(0)
-    v = np.concatenate([obs_pdn, obs_tn])
-    s1, s2 = sharer.share(v, rng)
-    return sharer.decode(sharer.add(s1, s2))
+def _agg_state(obs_pdn, obs_tn):
+    """Full-information state: concatenated PDN + TN observations."""
+    return np.concatenate([obs_pdn, obs_tn])
 
 
-def evaluate(env, agent, norm_full, n_episodes=3, reward_scale=1.0, sharer=None):
+def evaluate(env, agent, norm_full, n_episodes=3, reward_scale=1.0):
     sums = {"reward": 0.0, "r_pdn": 0.0, "r_tn": 0.0, "vviol": 0.0,
             "served": 0.0, "required": 0.0, "queue": 0.0, "ttt": 0.0}
     for _ in range(n_episodes):
         obs_pdn, obs_tn = env.reset()
         done = False
+        ep_peak_queue = 0.0
         while not done:
-            full = _agg_state(obs_pdn, obs_tn, sharer)
+            full = _agg_state(obs_pdn, obs_tn)
             a_pdn = agent.act_pdn(norm_full(full), deterministic=True)
             a_tn = agent.act_tn(norm_full(full), deterministic=True)
-            # CTDE is the PURE-SAC full-information upper bound: no physics
-            # safety layer (that is a PIP-SAC method component)
+            # Same physics safety projection as Independent: all methods
+            # share the action treatment so the only variable that differs is
+            # the information the critic sees (full obs here).
+            a_pdn, a_tn = physics_projection(a_pdn, obs_pdn, a_tn, obs_tn)
             obs_pdn2, obs_tn2, r, done, info = env.step(a_pdn, a_tn)
             rc = info["reward_components"]
             tn_info = info["traffic"]
@@ -80,12 +76,15 @@ def evaluate(env, agent, norm_full, n_episodes=3, reward_scale=1.0, sharer=None)
             sums["vviol"] += rc["voltage_violation"]
             sums["served"] += float(np.sum(info["ev_demand"]))
             sums["required"] += float(tn_info.get("required_charging_demand", 0.0))
-            sums["queue"] = max(sums["queue"],
-                                float(np.sum(env.traffic_network.station_queue_vehicles)))
+            ep_peak_queue = max(
+                ep_peak_queue,
+                float(np.sum(env.traffic_network.station_queue_vehicles)),
+            )
             sums["ttt"] += tn_info.get("total_travel_time", 0.0)
             obs_pdn, obs_tn = obs_pdn2, obs_tn2
+        sums["queue"] += ep_peak_queue
     out = {k: v / n_episodes for k, v in sums.items() if k != "queue"}
-    out["queue"] = sums["queue"]
+    out["queue"] = sums["queue"] / n_episodes
     return out
 
 
@@ -94,24 +93,35 @@ def main():
     p.add_argument("--config", default="config/config_scalability.yaml")
     p.add_argument("--data", default="data/scalability_data")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--eval-seed", type=int, default=None,
+                   help="held-out scenario stream (default: seed+100000)")
     p.add_argument("--episodes", type=int, default=400)
     p.add_argument("--eval-interval", type=int, default=25)
     p.add_argument("--eval-episodes", type=int, default=3)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--buffer-capacity", type=int, default=200_000)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--actor-lr", type=float, default=1e-5)
     p.add_argument("--gamma", type=float, default=0.99)
-    p.add_argument("--reward-scale", type=float, default=100.0)
+    p.add_argument("--reward-scale", type=float, default=100.0,
+                   help="divide reward before TD learning; shared by all methods")
+    p.add_argument("--no-reward-centering", dest="reward_centering",
+                   action="store_false")
+    p.set_defaults(reward_centering=True)
+    p.add_argument("--init-alpha", type=float, default=0.005)
+    p.add_argument("--alpha-min", type=float, default=0.001)
+    p.add_argument("--target-entropy-scale", type=float, default=1.0)
     p.add_argument("--updates-per-step", type=int, default=1)
     p.add_argument("--warmup-steps", type=int, default=2000)
+    p.add_argument("--critic-prefit-steps", type=int, default=1000)
+    p.add_argument("--policy-delay", type=int, default=4)
+    p.add_argument("--actor-prox-coef", type=float, default=2.0,
+                   help="trust-region penalty to replay behavior actions")
+    p.add_argument("--actor-q-scale", type=float, default=1.0)
+    p.add_argument("--actor-observation", choices=["local", "full"],
+                   default="local",
+                   help="local = standard CTDE; full = centralized execution")
     p.add_argument("--station-observations", action="store_true")
-    p.add_argument("--smc", "--smpc", action="store_true",
-                   help="SMPC mode: states and critic gradients are aggregated "
-                        "through additive secret sharing (parties never see "
-                        "each other's raw state); optionally add DP noise")
-    p.add_argument("--dp-sigma", type=float, default=0.0,
-                   help="Gaussian noise std (x clip) on the aggregated critic "
-                        "gradient (DP-SGD, RDP budgeted)")
     p.add_argument("--clip-norm", type=float, default=1.0)
     p.add_argument("--out-dir", default="results/ctde_sac")
     p.add_argument("--device", default="cuda")
@@ -124,25 +134,39 @@ def main():
     if args.station_observations:
         cfg["power_grid"]["station_observations"] = True
 
-    env = CoupledEnvironment(args.data, cfg)
+    eval_seed = args.eval_seed if args.eval_seed is not None \
+        else args.seed + 100_000
+    env = CoupledEnvironment(args.data, cfg, seed=args.seed)
+    eval_env = CoupledEnvironment(args.data, cfg, seed=eval_seed)
+    neutral = measure_neutral_reward(
+        cfg, args.data, episodes=args.eval_episodes, seed=eval_seed)
     pdn_obs_dim = env.get_pdn_observation_dim()
     tn_obs_dim = env.get_tn_observation_dim()
     full_dim = pdn_obs_dim + tn_obs_dim
-    sharer = SecretSharer() if args.smc else None
     pdn_act_dim = env.get_pdn_action_dim()
     tn_act_dim = env.get_tn_action_dim()
-    print(f"CTDE: full obs={full_dim} | pdn act={pdn_act_dim} tn act={tn_act_dim}")
+    method = "CTDE" if args.actor_observation == "local" else "Centralized"
+    print(f"{method}: critic obs={full_dim} | actor obs={args.actor_observation} "
+          f"| pdn act={pdn_act_dim} tn act={tn_act_dim}")
 
     agent = CTDESAC(full_dim, pdn_act_dim, tn_act_dim,
                     buffer_capacity=args.buffer_capacity,
-                    lr=args.lr, gamma=args.gamma, dp_sigma=args.dp_sigma,
-                    clip_norm=args.clip_norm, device=args.device)
+                    lr=args.lr, gamma=args.gamma, clip_norm=args.clip_norm,
+                    target_entropy_scale=args.target_entropy_scale,
+                    init_alpha=args.init_alpha, alpha_min=args.alpha_min,
+                    actor_lr=args.actor_lr, policy_delay=args.policy_delay,
+                    actor_prox_coef=args.actor_prox_coef,
+                    actor_q_scale=args.actor_q_scale,
+                    pdn_obs_dim=pdn_obs_dim,
+                    actor_observation=args.actor_observation,
+                    device=args.device)
     norm_full = RunningNorm(full_dim)
 
     os.makedirs(args.out_dir, exist_ok=True)
     logf = open(os.path.join(args.out_dir, "log.jsonl"), "w")
     rs = args.reward_scale
     ep_len = cfg["environment"].get("episode_length", 96)
+    reward_center = (neutral / ep_len) if args.reward_centering else 0.0
     global_step = 0
     t_start = time.time()
 
@@ -150,20 +174,27 @@ def main():
         obs_pdn, obs_tn = env.reset()
         ep_reward = 0.0
         for t in range(ep_len):
-            full = _agg_state(obs_pdn, obs_tn, sharer)
+            full = _agg_state(obs_pdn, obs_tn)
+            norm_full.update(full)
             a_pdn = agent.act_pdn(norm_full(full))
             a_tn = agent.act_tn(norm_full(full))
+            # Project actions by grid/traffic physics before execution, and
+            # store the PROJECTED actions in the buffer — otherwise the critic
+            # learns from actions the environment never executed. Matches PIP.
+            a_pdn, a_tn = physics_projection(a_pdn, obs_pdn, a_tn, obs_tn)
             obs_pdn2, obs_tn2, r, done, info = env.step(a_pdn, a_tn)
-            full2 = _agg_state(obs_pdn2, obs_tn2, sharer)
+            full2 = _agg_state(obs_pdn2, obs_tn2)
 
-            n_full = norm_full(full)
-            agent.buffer.push(n_full, a_pdn, a_tn, r / rs,
-                              norm_full(full2), done)
-            norm_full.update(full)
-
+            # Store physical/raw observations and normalize sampled batches
+            # consistently using the current statistics.
+            agent.buffer.push(
+                full, a_pdn, a_tn, (r - reward_center) / rs, full2, done)
             if global_step >= args.warmup_steps:
+                actor_live = global_step >= (
+                    args.warmup_steps + args.critic_prefit_steps)
                 for _ in range(args.updates_per_step):
-                    agent.update(args.batch_size)
+                    agent.update(args.batch_size, norm_full,
+                                 update_actor=actor_live)
 
             ep_reward += r
             obs_pdn, obs_tn = obs_pdn2, obs_tn2
@@ -172,15 +203,22 @@ def main():
                 break
 
         if ep % args.eval_interval == 0 or ep == args.episodes:
-            eval_metrics = evaluate(env, agent, norm_full,
-                                    args.eval_episodes, rs, sharer)
+            eval_env.seed(eval_seed)
+            eval_metrics = evaluate(eval_env, agent, norm_full,
+                                    args.eval_episodes, rs)
             rec = {
                 "episode": ep, "global_step": global_step,
+                "method": method,
+                "actor_observation": args.actor_observation,
                 "train_reward": ep_reward,
                 "elapsed_s": round(time.time() - t_start, 1),
                 "alpha_pdn": round(agent.alpha_pdn(), 4),
                 "alpha_tn": round(agent.alpha_tn(), 4),
                 **{f"eval_{k}": round(v, 2) for k, v in eval_metrics.items()},
+                "eval_dW_cost": round(delta_cost_kpd(eval_metrics["reward"], neutral), 2),
+                "eval_dW_pct": round(delta_cost_pct(eval_metrics["reward"], neutral), 2),
+                "neutral": round(neutral, 1),
+                "train_reward_center_per_step": round(reward_center, 4),
             }
             logf.write(json.dumps(rec) + "\n")
             logf.flush()
@@ -195,6 +233,13 @@ def main():
     agent.save(os.path.join(args.out_dir, "ctde"))
     np.savez(os.path.join(args.out_dir, "norm.npz"),
              full_mean=norm_full.mean, full_var=norm_full.m2 / max(norm_full.n, 1))
+    with open(os.path.join(args.out_dir, "metadata.json"), "w") as f:
+        json.dump({"method": method,
+                   "actor_observation": args.actor_observation,
+                   "full_dim": full_dim,
+                   "pdn_obs_dim": pdn_obs_dim,
+                   "tn_obs_dim": tn_obs_dim,
+                   "eval_seed": eval_seed}, f, indent=2)
     print(f"done in {time.time()-t_start:.0f}s; models saved to {args.out_dir}")
 
 

@@ -65,6 +65,14 @@ class TrafficNetwork:
         self.graph = data_loader.extended_graph
         self.links = data_loader.extended_links
         self.num_links = len(self.links)
+        # Cached per-link free-flow time (hours). For regular links this is the
+        # BPR t0; for charging links it is the rated-power, no-queue service
+        # time; for bypass/return the traversal time. Used as the UNCONTROLLABLE
+        # travel-time baseline: actual link time minus free-flow time is the
+        # delay a controller can affect (BPR congestion, voltage derating,
+        # queue waiting). Built once here, reused every step.
+        self._link_free_flow_times = np.array(
+            [lk.free_flow_time for lk in self.links], dtype=np.float64)
         
         # Link indices
         self.regular_link_ids = data_loader.regular_link_ids
@@ -140,9 +148,9 @@ class TrafficNetwork:
         self.queue_observations = bool(
             traffic_config.get('queue_observations', False)
         )
-        self.queue_observation_scale = float(
-            traffic_config.get('queue_observation_scale', 20.0)
-        )
+        # Deprecated compatibility field. Queue observations are now always
+        # returned in vehicles; scaling belongs in the learner normalizer.
+        self.queue_observation_scale = 1.0
         # Method of Successive Averages iterations for the stochastic user
         # equilibrium (flow <-> travel-time fixed point). 1 = legacy one-shot
         # assignment on lagged times; >=6 approximates a proper equilibrium.
@@ -189,6 +197,7 @@ class TrafficNetwork:
         self._sample_base_seed = int(
             traffic_config.get('ev_sample_seed', 12345)
         )
+        self._episode_sample_seed = self._sample_base_seed
         # Stations whose demand is price-INELASTIC (mandatory long-trip
         # charging, e.g. the corridor/service-area stations). See
         # get_station_price_factors.
@@ -243,12 +252,32 @@ class TrafficNetwork:
         self._event_link_factors: dict = {}
         self._event_od_factors: dict = {}
         self._congestion_events = traffic_config.get('congestion_events', [])
+        self.episode_congestion_events = list(self._congestion_events)
         # This step's per-OD charge ratio and mean charge energy (MWh/vehicle).
         self._od_charge_ratio: dict = {}
         self._od_avg_energy_kwh: dict = {}
         self.current_avg_energy_mwh: float = float(
             self.config.get('environment', {}).get('coupling_constant', 0.05)
         )
+        # Episode-level exogenous OD demand used only for the fixed free-flow
+        # welfare reference. CoupledEnvironment refreshes it after sampling
+        # demand uncertainty and before any action-dependent elasticity.
+        self.reference_od_demand = None
+
+        # Scenario (EventEngine) per-step modifiers.  Empty until
+        # set_scenario_modifiers is called each step; scenario factors are
+        # layered ON TOP of the config-driven congestion events (scenario
+        # wins on a collision).  Never mutated by the network itself, so a
+        # step without active scenario events is byte-identical to the
+        # no-scenario baseline.
+        self._scenario_link_factors: dict = {}
+        self._scenario_od_factors: dict = {}
+        self._scenario_station_power: dict = {}
+        self._scenario_station_online: dict = {}
+        # Effective service time (h) of an offline station: large but finite
+        # so M/G/k and BPR numerics stay bounded while route choice learns to
+        # avoid the dead station.
+        self._outage_service_time_h = 24.0
     
     def _enumerate_paths(self) -> None:
         """
@@ -572,6 +601,13 @@ class TrafficNetwork:
         self.current_charging_prices = np.zeros(
             self.data_loader.fcs_data.num_stations, dtype=np.float32
         )
+        # Episode-local SOC aggregates must not leak from the previous day into
+        # the first step's charging-link cost and route choice.
+        self._od_charge_ratio = {}
+        self._od_avg_energy_kwh = {}
+        self.current_avg_energy_mwh = float(
+            self.config.get('environment', {}).get(
+                'coupling_constant', 0.05))
 
         # Dynamic FCS queue state (only used when dynamic_station_queues is on).
         num_stations = self.data_loader.fcs_data.num_stations
@@ -595,7 +631,21 @@ class TrafficNetwork:
         # PDN derating factors are updated (see _serve_queues).
         self.station_queue_before = np.zeros(num_stations, dtype=np.float64)
 
+        # Scenario modifiers must not leak from a previous episode (scenario
+        # or not): each step's factors are (re)set by set_scenario_modifiers
+        # before use, and a fresh episode starts with no scenario events.
+        self._scenario_link_factors = {}
+        self._scenario_od_factors = {}
+        self._scenario_station_power = {}
+        self._scenario_station_online = {}
+
         return self.get_observation()
+
+    def set_episode_seed(self, episode_seed: int) -> None:
+        """Select a reproducible virtual-EV population for this episode."""
+        self._episode_sample_seed = (
+            self._sample_base_seed + int(episode_seed)
+        ) % (2**32 - 1)
     
     def step(self, tolls: np.ndarray, charging_prices: np.ndarray, 
              time_step: int) -> Tuple[np.ndarray, dict]:
@@ -655,6 +705,12 @@ class TrafficNetwork:
             # Total system travel time = sum_link flow * travel_time (ITSO objective).
             'total_travel_time': float(np.sum(
                 self.current_flows.link_flows * self.current_flows.link_times)),
+            # Controller-independent reference: exogenous OD demand on its
+            # shortest free-flow paths.  Do NOT use the policy-induced link
+            # flows here; doing so moves the baseline when tolls cause reroutes
+            # and lets the controller change its own reward origin.
+            'total_free_flow_travel_time': self._reference_free_flow_time(
+                time_step),
             'congestion_index': self._compute_congestion_index(),
             'charging_flows': self.current_flows.charging_link_flows.copy(),
             'toll_revenue': self._compute_toll_revenue() * self.time_resolution,
@@ -677,16 +733,33 @@ class TrafficNetwork:
 
         return obs, info
     
+    def set_scenario_modifiers(self, mods: dict) -> None:
+        """Store THIS STEP's scenario modifiers (computed by the EventEngine).
+
+        Only the traffic-side keys are consumed here (road_capacity,
+        od_demand, station_power, station_online); power-grid keys are
+        ignored.  Called by CoupledEnvironment.step before the traffic step
+        so _update_events / assignment / serve all see the same factors.
+        """
+        self._scenario_link_factors = dict(mods.get('road_capacity', {}))
+        self._scenario_od_factors = dict(mods.get('od_demand', {}))
+        self._scenario_station_power = dict(mods.get('station_power', {}))
+        self._scenario_station_online = dict(mods.get('station_online', {}))
+
     def _update_events(self, time_step: int) -> None:
         """Activate deterministic congestion events for the current step.
 
         Accident: effective link capacity x=capacity_factor on the given
         original link (BPR time and congestion metrics see the reduced
         capacity). Special event: OD demand x=demand_factor (assignment).
+
+        Scenario events (EventEngine) are layered on top afterwards: same
+        factor semantics, scenario wins on a collision, and empty scenario
+        dicts keep the step identical to the no-scenario baseline.
         """
         self._event_link_factors = {}
         self._event_od_factors = {}
-        for ev in self._congestion_events:
+        for ev in self.episode_congestion_events:
             step = int(ev.get('step', 0))
             duration = int(ev.get('duration', 1))
             if step <= time_step < step + duration:
@@ -698,6 +771,90 @@ class TrafficNetwork:
                     self._event_od_factors[int(ev['od'])] = float(
                         ev.get('demand_factor', 2.0)
                     )
+        self._event_link_factors.update(self._scenario_link_factors)
+        self._event_od_factors.update(self._scenario_od_factors)
+
+    def _reference_charging_ratio(self, od_index: int, origin: int,
+                                  destination: int, time_step: int) -> float:
+        """Action-independent SOC charging ratio for the welfare reference.
+
+        Uses the same deterministic virtual vehicles as the operational model,
+        but evaluates their trip energy on the shortest untolled free-flow EV
+        path.  Hence the reference changes with exogenous scenario/time, never
+        with the learned price or toll action.
+        """
+        paths = self.od_paths.get((origin, destination, 'EV'), [])
+        trip_h = min((p.free_flow_time for p in paths), default=0.0)
+        trip_km = trip_h * self.ev_free_flow_speed_kmh
+        rng = np.random.default_rng(
+            self._episode_sample_seed + time_step * 131 + od_index * 17
+        )
+        needs = []
+        assigned = 0
+        for ti, vehicle_type in enumerate(self.ev_types):
+            if ti == len(self.ev_types) - 1:
+                n_type = max(0, self.ev_sample_size - assigned)
+            else:
+                n_type = max(
+                    1, int(round(vehicle_type['share'] * self.ev_sample_size))
+                )
+                assigned += n_type
+            if n_type == 0:
+                continue
+            battery = float(vehicle_type.get(
+                'battery_kwh', self.ev_battery_kwh
+            ))
+            energy_per_km = float(vehicle_type.get(
+                'energy_per_km', self.ev_energy_per_km
+            ))
+            soc0 = rng.uniform(
+                float(vehicle_type['soc_min']),
+                float(vehicle_type['soc_max']),
+                size=n_type,
+            )
+            remaining = soc0 - trip_km * energy_per_km / battery
+            needs.append(remaining < self.ev_min_remaining_soc)
+        if not needs:
+            return 0.0
+        return float(np.mean(np.concatenate(needs)))
+
+    def _reference_free_flow_time(self, time_step: int) -> float:
+        """Fixed per-step free-flow reference in flow-rate x hour units.
+
+        The reference uses episode demand sampled at reset, the exogenous
+        time-of-day/event multipliers, and shortest free-flow paths. It is
+        therefore comparable across policies within the same scenario.
+        """
+        od = self.data_loader.od_pair_data
+        if od is None:
+            return 0.0
+        demand_ref = self.reference_od_demand
+        if demand_ref is None or len(demand_ref) != od.num_pairs:
+            demand_ref = od.base_demand
+        tod = self.demand_profile[time_step % 96]
+        total = 0.0
+        for i in range(od.num_pairs):
+            origin = int(od.origin[i])
+            destination = int(od.destination[i])
+            demand = (float(demand_ref[i]) * tod
+                      * self._event_od_factors.get(i, 1.0))
+            if od.is_ev[i] == 0:
+                paths = self.od_paths.get((origin, destination, 'GV'), [])
+                t_ref = min((p.free_flow_time for p in paths), default=0.0)
+                total += demand * t_ref
+                continue
+
+            demand *= self.ev_demand_scale
+            paths = self.od_paths.get((origin, destination, 'EV'), [])
+            charging = [p.free_flow_time for p in paths if p.has_charging]
+            bypass = [p.free_flow_time for p in paths if not p.has_charging]
+            t_charge = min(charging, default=min(bypass, default=0.0))
+            t_bypass = min(bypass, default=t_charge)
+            omega = self._reference_charging_ratio(
+                i, origin, destination, time_step
+            )
+            total += demand * (omega * t_charge + (1.0 - omega) * t_bypass)
+        return float(total)
 
     def _effective_link_capacity(self, link_id: int) -> float:
         """Link capacity including any active accident event."""
@@ -739,7 +896,13 @@ class TrafficNetwork:
             self.config.get('environment', {}).get('coupling_constant', 0.05)
         )
         rated_power_mw = e_bar_nominal / max(base, 1e-9)  # fixed 150 kW
+        if not self._scenario_station_online.get(station_id, True):
+            # Scenario outage: zero charging power.  Return the finite large
+            # service time so M/G/k stays bounded while the station becomes
+            # effectively unusable for route choice (EVs route elsewhere).
+            return self._outage_service_time_h
         pf = float(self.station_power_factors[station_id])
+        pf *= self._scenario_station_power.get(station_id, 1.0)
         return avg_e / max(rated_power_mw * pf, 1e-6)
 
     def _serve_queues(self) -> None:
@@ -755,6 +918,18 @@ class TrafficNetwork:
         served = np.zeros_like(arrivals)
         waiting = np.zeros_like(arrivals)
         for station_id in range(arrivals.size):
+            if not self._scenario_station_online.get(station_id, True):
+                # Scenario outage: nothing can be served; all arrivals (and the
+                # backlog) keep waiting.  The queue growth is the unserved
+                # signal; the waiting estimate is only an internal diagnostic.
+                self.station_service_capacity_rate[station_id] = 0.0
+                queue_before = float(self.station_queue_before[station_id])
+                available = queue_before + arrivals[station_id] * dt
+                self.station_queue_vehicles[station_id] = available
+                served[station_id] = 0.0
+                waiting[station_id] = (
+                    queue_before / max(arrivals[station_id] * dt, 1e-9) + dt)
+                continue
             service_time = self._station_service_time(station_id)
             plugs = max(
                 float(self.data_loader.fcs_data.capacity[station_id])
@@ -800,6 +975,9 @@ class TrafficNetwork:
         # Re-run the serve pass: same arrivals, same start-of-step backlog,
         # but with physically derated service rates.
         self._serve_queues()
+        # Charging-link service/waiting times must describe this same PDN-
+        # derated step, not the previous step's voltage factor.
+        self._update_link_times()
 
     def _update_link_costs(self) -> None:
         """Update link monetary costs based on current tolls"""
@@ -935,7 +1113,7 @@ class TrafficNetwork:
                 continue
             o, d = int(od.origin[i]), int(od.destination[i])
             rng = np.random.default_rng(
-                self._sample_base_seed + time_step * 131 + i * 17
+                self._episode_sample_seed + time_step * 131 + i * 17
             )
             paths = self.od_paths.get((o, d, 'EV'), [])
             # Toll-aware trip length: a toll raises the cost of toll-road paths,
@@ -1248,20 +1426,19 @@ class TrafficNetwork:
         """
         Get current observation [X_C, X_R] (+ per-station queue block if
         queue_observations is enabled — the queue is a cross-step backlog the
-        agents must see for the state to be Markov).
+        agents must see for the state to be Markov). All observation channels
+        remain in physical units; neural-network scaling belongs in the
+        running normalizer, not in the environment state.
 
         Returns:
-            Concatenated charging and regular link flows (+ queue scaled)
+            Concatenated charging/regular link flows and queue vehicles
         """
         obs = [
             self.current_flows.charging_link_flows,
             self.current_flows.regular_link_flows,
         ]
         if self.queue_observations:
-            obs.append(
-                self.station_queue_vehicles.astype(np.float32)
-                * self.queue_observation_scale
-            )
+            obs.append(self.station_queue_vehicles.astype(np.float32))
         return np.concatenate(obs)
 
     def get_observation_dim(self) -> int:

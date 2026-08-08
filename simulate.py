@@ -7,6 +7,8 @@ attached.
 
 Usage:
     python simulate.py --config config/config_physical.yaml --action neutral
+    python simulate.py --config config/config_scalability_d30.yaml \\
+        --scenario train-id#0040          # replay one manifest scenario day
 """
 import argparse
 import json
@@ -34,9 +36,9 @@ def make_actions(env, mode, rng):
     raise ValueError(f"unknown action mode: {mode}")
 
 
-def run(config, steps, mode, seed, data_dir="data"):
+def run(config, steps, mode, seed, data_dir="data", scenario=None):
     rng = np.random.default_rng(seed)
-    env = CoupledEnvironment(data_dir, config)
+    env = CoupledEnvironment(data_dir, config, seed=seed, scenario=scenario)
     env.reset()
 
     traj = []
@@ -104,11 +106,33 @@ def main():
     p.add_argument("--steps", type=int, default=96)
     p.add_argument("--action", default="neutral", choices=["neutral", "random"])
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--scenario", default=None, metavar="SCENARIO_ID",
+                   help="replay one manifest scenario by id, e.g. "
+                        "train-id#0040 (implies --manifest)")
+    p.add_argument("--manifest", default="data/scenarios/manifest_d30.jsonl",
+                   help="manifest used by --scenario")
     p.add_argument("--save", default=None, help="save trajectory JSON to this path")
     args = p.parse_args()
 
     cfg = load_config(args.config)
-    traj, total = run(cfg, args.steps, args.action, args.seed, args.data)
+    scenario = None
+    if args.scenario:
+        from src.environment.scenario import load_manifest
+        manifest = load_manifest(args.manifest)
+        for sc in manifest:
+            if sc.scenario_id == args.scenario:
+                scenario = sc
+                break
+        if scenario is None:
+            raise SystemExit(f"scenario {args.scenario} not in {args.manifest}")
+        print(f"scenario {scenario.scenario_id} [{scenario.split}] "
+              f"day_seed={scenario.seed} events=")
+        for ev in scenario.events:
+            print(f"    {ev}")
+        if not scenario.events:
+            print("    (normal day, no events)")
+    traj, total = run(cfg, args.steps, args.action, args.seed, args.data,
+                      scenario=scenario)
     summarize(traj, total)
     if args.save:
         os.makedirs(os.path.dirname(args.save) or ".", exist_ok=True)

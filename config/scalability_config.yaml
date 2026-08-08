@@ -177,7 +177,5 @@ uncertainty:
   weather_factors: [1.0, 0.7, 0.3]
   load_uncertainty: false
   load_noise_std: 0.1
-  equipment_failure: false
-  failure_rate: 0.05
   use_fixed_seed: false
   random_seed: 42

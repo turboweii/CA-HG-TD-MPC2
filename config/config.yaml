@@ -201,8 +201,6 @@ uncertainty:
   load_noise_std: 0.1           # 10% standard deviation
   
   # Equipment failure (optional, disabled by default)
-  equipment_failure: false
-  failure_rate: 0.05            # 5% probability per episode
   
   # Random seed control
   use_fixed_seed: false         # Set true for reproducible experiments
